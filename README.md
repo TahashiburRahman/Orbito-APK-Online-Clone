@@ -4,6 +4,22 @@ A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbit
 
 ---
 
+## Screenshots
+
+### Gameplay & 3D Board
+
+| Title Screen (3D Interactive Board) | Classic Terracotta — 3D Isometric Gameplay | Ocean Blue — Top-Down View |
+| :---: | :---: | :---: |
+| ![Title Screen](docs/screenshots/title-screen.png) | ![Gameplay 3D View](docs/screenshots/gameplay-board.png) | ![Gameplay Top-Down Ocean Blue](docs/screenshots/gameplay-topdown.png) |
+
+### Menus & Customization UI
+
+| Unified VS Match (Online & Bot) | Skin Shop (Boards & Marbles) | Settings & 3D `.glb` Export |
+| :---: | :---: | :---: |
+| ![VS Match Modal](docs/screenshots/vs-modal.png) | ![Shop UI](docs/screenshots/shop-ui.png) | ![Settings Drawer](docs/screenshots/settings-drawer.png) |
+
+---
+
 ## Features
 
 - **Authentic 3D Square Orbito Board (`Three.js` / WebGL2)**
@@ -47,6 +63,7 @@ A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbit
 ├── vite.config.ts             # Vite + Tailwind + VitePWA manifest & Workbox offline caching
 ├── capacitor.config.json      # Capacitor wrapper config pointing to dist/ for offline APK builds
 ├── index.html                 # Entry HTML with mobile viewport, theme-color, and iOS/Android tags
+├── docs/screenshots/          # Gameplay and UI screenshots displayed in README.md
 ├── public/                    # PWA icons (192x192, 512x512, maskable 512x512, apple-touch-icon, SVG)
 └── src/
     ├── App.tsx                # Root state coordinator, match lifecycle, audio/haptics/profile wiring

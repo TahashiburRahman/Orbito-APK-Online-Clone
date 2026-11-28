@@ -443,19 +443,24 @@ export default function App() {
 
     const rafId = window.requestAnimationFrame(() => {
       if (cancelled) return;
+      let ctrl: OrbitoSceneController | null = null;
+      const syncSceneReady = (instance: OrbitoSceneController) => {
+        instance.setBoardTheme(latestThemeRef.current);
+        instance.setMarbleSkin(latestMarbleSkinRef.current);
+        instance.updateState(latestVisualStateRef.current);
+        setSceneStatus('ready');
+        setSceneError(null);
+      };
+
       try {
-        const ctrl = new OrbitoSceneController(
+        ctrl = new OrbitoSceneController(
           container,
           {
             onCellClick: handleCellClick,
             onOrbitClick: handleOrbitClick,
             onReady: () => {
-              if (cancelled) return;
-              ctrl.setBoardTheme(latestThemeRef.current);
-              ctrl.setMarbleSkin(latestMarbleSkinRef.current);
-              ctrl.updateState(latestVisualStateRef.current);
-              setSceneStatus('ready');
-              setSceneError(null);
+              if (cancelled || !ctrl) return;
+              syncSceneReady(ctrl);
             },
             onContextLost: () => {
               if (cancelled) return;
@@ -465,12 +470,8 @@ export default function App() {
               );
             },
             onContextRestored: () => {
-              if (cancelled) return;
-              ctrl.setBoardTheme(latestThemeRef.current);
-              ctrl.setMarbleSkin(latestMarbleSkinRef.current);
-              ctrl.updateState(latestVisualStateRef.current);
-              setSceneStatus('ready');
-              setSceneError(null);
+              if (cancelled || !ctrl) return;
+              syncSceneReady(ctrl);
               showToast('3D graphics restored');
             },
           },
@@ -482,6 +483,7 @@ export default function App() {
           return;
         }
         sceneRef.current = ctrl;
+        syncSceneReady(ctrl);
       } catch (err) {
         if (cancelled) return;
         setSceneStatus('error');
