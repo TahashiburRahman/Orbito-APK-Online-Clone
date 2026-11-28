@@ -1,0 +1,60 @@
+import type { OrbitoState, PlayerColor } from '../game/types.ts';
+
+export interface PlayerSeatView {
+  nickname: string;
+  connected: boolean;
+  rematchReady: boolean;
+}
+
+export interface RoomSnapshot {
+  code: string;
+  status: 'waiting' | 'playing' | 'finished';
+  players: {
+    white: PlayerSeatView | null;
+    black: PlayerSeatView | null;
+  };
+  game: OrbitoState;
+}
+
+export type ClientToServerMessage =
+  | { type: 'room:create'; nickname: string }
+  | { type: 'room:join'; code: string; nickname: string; sessionToken?: string }
+  | { type: 'matchmaking:join'; nickname: string }
+  | { type: 'matchmaking:cancel' }
+  | {
+      type: 'room:action';
+      code: string;
+      action:
+        | { type: 'place'; cell: number }
+        | { type: 'move'; from: number; to: number };
+    }
+  | { type: 'room:orbit'; code: string }
+  | { type: 'room:rematch'; code: string }
+  | { type: 'room:leave'; code: string };
+
+export type ServerToClientMessage =
+  | {
+      type: 'room:joined';
+      code: string;
+      seat: PlayerColor;
+      sessionToken: string;
+      room: RoomSnapshot;
+    }
+  | {
+      type: 'matchmaking:waiting';
+    }
+  | {
+      type: 'matchmaking:cancelled';
+    }
+  | {
+      type: 'room:state';
+      room: RoomSnapshot;
+    }
+  | {
+      type: 'room:notice';
+      message: string;
+    }
+  | {
+      type: 'room:error';
+      message: string;
+    };

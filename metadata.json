@@ -1,0 +1,6 @@
+{
+  "name": "Orbito 3D",
+  "description": "A minimalist matte slate 3D strategy board game with online room-code multiplayer, multi-tier AI, and offline mobile PWA support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

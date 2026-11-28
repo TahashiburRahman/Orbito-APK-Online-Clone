@@ -1,0 +1,61 @@
+# AGENT.md — Orbito 3D Engineering Guide
+
+This file documents the architecture, invariants, and verification workflow for AI coding agents working on **Orbito 3D**.
+
+---
+
+## 1. Architecture Overview
+
+- **Runtime**: Full-stack TypeScript app running Express + WebSocket (`ws`) in `server.ts` on port `3000`.
+  - Development (`npm run dev`): `tsx server.ts` mounts Vite (`middlewareMode: true`, HMR disabled via `DISABLE_HMR=true`).
+  - Production (`npm run build && NODE_ENV=production npm start`): Serves `dist/` from `server.ts` with SPA fallback.
+- **Game Engine (`src/game/`)**: Pure, deterministic state machine shared identically by client (`App.tsx`, `ai.ts`) and authoritative multiplayer server (`server.ts`).
+- **3D Renderer (`src/three/`)**: Vanilla Three.js (`OrbitoSceneController`) isolated inside a single `<div ref={mountRef} />` in `App.tsx`. UI overlays sit in sibling layers without `backdrop-filter`.
+- **Client Persistence (`src/utils/playerProfile.ts`, `src/three/boardThemes.ts`)**: `localStorage` stores player nickname, XP, Orbito Coins, match stats, owned/equipped Board Skins, and owned/equipped Marble Skins.
+
+---
+
+## 2. Critical Invariants (Do Not Break)
+
+1. **Counterclockwise Orbit Ring Parity**
+   - `src/game/rules.ts` defines the authoritative 4×4 cell indices (`0..15`, row-major):
+     - `OUTER_RING = [0, 4, 8, 12, 13, 14, 15, 11, 7, 3, 2, 1]`
+     - `INNER_RING = [5, 9, 10, 6]`
+   - `src/three/boardLayout.ts` (`getNextOrbitCell`, `getSlotFlowAngle`) and `src/three/OrbitoScene.ts` (`animateOrbitTransition`, title demo orbit) derive direction directly from `OUTER_RING` and `INNER_RING`. Never alter ring order in only one file.
+
+2. **Server-Authoritative Online State**
+   - `server.ts` validates every `room:action` and `room:orbit` using `applyPlaceMarble`, `applyMoveOpponentMarble`, and `applyOrbit`.
+   - `App.tsx` tracks `prevOnlineStateRef` so `room:state` updates during an active match do **not** clobber local pause/modal UI state; it only initializes match state when entering `status === 'playing'` or when `actionSeq` resets to `0` on rematch.
+
+3. **Three.js / WebGL Stability Rules**
+   - **Never call `.computeTangents()` on non-indexed `ExtrudeGeometry`** (causes runtime attribute error).
+   - Respect `this.isSoftwareGl` checks (disable shadows, antialias, damping, and switch to `afterDraw` fence loop under SwiftShader/software GL).
+   - Keep `SRGBColorSpace` on albedo `CanvasTexture`s; keep bump/roughness maps linear.
+   - Zero heap allocations inside `OrbitoSceneController.tick()` (reuse module-level `_vec3A`, `_vec3B`, `_rollAxis`, `_deltaQuat`, `_mat4`, `_quat`, `_scaleVec`, `_mouse`).
+   - Dispose geometries, materials, textures, and clear `confettiTimerId` / `animTimerRef` / `winModalTimerRef` / `aiTimerRef` on reset or unmount.
+   - `exportBoardGlb()` must strip non-board helper meshes (`SlotIndicator_*`, `CentralButtonOrbitReadyRing`) from cloned groups.
+   - Keep `webglcontextlost` / `webglcontextrestored` handlers and `AppErrorBoundary` (`src/components/AppErrorBoundary.tsx`) intact so Web and Android WebView builds display actionable loading and recovery UI.
+
+4. **PWA & Android APK Readiness**
+   - `vite.config.ts` generates the Web App Manifest and Workbox Service Worker (`devOptions.enabled: true`).
+   - Keep `assets/aistudio/**` in `workbox.globIgnores` so chat reference PNGs are never precached into the offline APK bundle.
+   - Keep `/api/`, `/ws`, and `/.well-known/` in `workbox.navigateFallbackDenylist`.
+   - `src/network/useOnlineRoom.ts` must respect optional `VITE_SERVER_URL` so Capacitor/WebView APKs (`capacitor://`, `https://localhost`, `file://`) can connect to a hosted multiplayer server, and enforces an 8s connect timeout + bounded reconnect attempts with runtime-aware error messages (`src/utils/runtimeEnv.ts`).
+   - `server.ts` serves `/.well-known/assetlinks.json` (configured via `ANDROID_PACKAGE_NAME` and `ANDROID_SHA256_FINGERPRINT`) and CORS headers on `/api/*`.
+
+---
+
+## 3. UI & Design Conventions
+
+- **Colors & Typography**: CSS custom properties (`--orbito-accent`, `--orbito-accent-dark`, `--orbito-highlight`, `--orbito-bg`) are synced dynamically in `App.tsx` when equipping any of the 6 Board Skins.
+- **No `window.alert` / `window.confirm` / `window.open`**: Use in-app modals/toasts (`TitleScreen`, `GameHud`, `ShopModal`).
+- **Title Bottom Tray (`src/components/TitleScreen.tsx`)**: 5-slot layout (`Friends`, `Pass Phone`, `VS` [opens unified VS Online + VS Bot modal], `Create Room`, `Shop`).
+
+---
+
+## 4. Verification Checklist Before Finishing Changes
+
+1. Run TypeScript check: `npm run lint` (`tsc --noEmit`) — must pass with 0 errors.
+2. Run production build: `npm run build` (`vite build`) — must succeed and emit `dist/sw.js` and `dist/manifest.webmanifest`.
+3. Confirm `server.ts` compiles/starts cleanly on port `3000` (`npm run dev`).
+4. Verify no unused exports/imports or uncleaned timers were introduced.

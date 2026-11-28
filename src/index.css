@@ -1,0 +1,161 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Orbitron", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Poppins", ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+:root {
+  --orbito-accent: #bb4832;
+  --orbito-accent-dark: #70211a;
+  --orbito-highlight: #d66a50;
+  --orbito-bg: #1a120e;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--orbito-bg);
+    color: #faf3ea;
+    font-family: var(--font-sans);
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+  }
+}
+
+.wood-panel {
+  background-color: #241812;
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 215, 175, 0.018) 0px,
+      rgba(255, 215, 175, 0.018) 2px,
+      transparent 2px,
+      transparent 11px
+    ),
+    linear-gradient(180deg, rgba(212, 130, 88, 0.06) 0%, rgba(18, 10, 6, 0.25) 100%);
+}
+
+.wood-bar {
+  background-color: rgba(31, 21, 16, 0.94);
+  background-image:
+    repeating-linear-gradient(
+      90deg,
+      rgba(255, 215, 175, 0.016) 0px,
+      rgba(255, 215, 175, 0.016) 2px,
+      transparent 2px,
+      transparent 13px
+    ),
+    linear-gradient(180deg, rgba(184, 68, 44, 0.08) 0%, rgba(16, 9, 6, 0.4) 100%);
+}
+
+@keyframes orbitoFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes orbitoSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes orbitoSlideRight {
+  from {
+    opacity: 0;
+    transform: translateX(36px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes orbitoSlideDown {
+  from {
+    opacity: 0;
+    transform: translateY(-18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes orbitoGlowPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 18px rgba(200, 78, 50, 0.55), 0 8px 22px rgba(0, 0, 0, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 30px rgba(221, 163, 93, 0.72), 0 10px 26px rgba(184, 68, 44, 0.4);
+  }
+}
+
+@keyframes orbitoTrophyBounce {
+  0% {
+    opacity: 0;
+    transform: scale(0.4) translateY(20px);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12) translateY(-6px);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes orbitoConfettiFall {
+  0% {
+    opacity: 0;
+    transform: translateY(-20px) rotate(0deg);
+  }
+  15% {
+    opacity: 0.9;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(100vh) rotate(360deg);
+  }
+}
+
+.animate-orbito-fade {
+  animation: orbitoFadeIn 0.2s ease-out both;
+}
+
+.animate-orbito-slide-up {
+  animation: orbitoSlideUp 0.3s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-orbito-slide-right {
+  animation: orbitoSlideRight 0.3s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-orbito-slide-down {
+  animation: orbitoSlideDown 0.25s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-orbito-glow {
+  animation: orbitoGlowPulse 2.2s ease-in-out infinite;
+}
+
+.animate-orbito-trophy {
+  animation: orbitoTrophyBounce 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+}
