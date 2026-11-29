@@ -30,7 +30,8 @@ export type ClientToServerMessage =
     }
   | { type: 'room:orbit'; code: string }
   | { type: 'room:rematch'; code: string }
-  | { type: 'room:leave'; code: string };
+  | { type: 'room:leave'; code: string }
+  | { type: 'ping' };
 
 export type ServerToClientMessage =
   | {
@@ -57,6 +58,9 @@ export type ServerToClientMessage =
   | {
       type: 'room:error';
       message: string;
+    }
+  | {
+      type: 'pong';
     };
 
 export interface RoomLookupResponse {

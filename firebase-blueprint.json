@@ -1,0 +1,214 @@
+{
+  "entities": {
+    "PlayerSeat": {
+      "title": "PlayerSeat",
+      "description": "Authenticated participant seated in White or Black inside an Orbito room.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 18
+        },
+        "connected": {
+          "type": "boolean"
+        },
+        "rematchReady": {
+          "type": "boolean"
+        }
+      },
+      "required": ["uid", "nickname", "connected", "rematchReady"]
+    },
+    "OrbitoSupplies": {
+      "title": "OrbitoSupplies",
+      "description": "Remaining unplaced marble counts per player (0-8).",
+      "type": "object",
+      "properties": {
+        "white": {
+          "type": "integer"
+        },
+        "black": {
+          "type": "integer"
+        }
+      },
+      "required": ["white", "black"]
+    },
+    "OrbitoGameState": {
+      "title": "OrbitoGameState",
+      "description": "Complete 4x4 Orbito board and turn state stored cleanly as native Firestore Maps and bounded Lists.",
+      "type": "object",
+      "properties": {
+        "board": {
+          "type": "array",
+          "description": "Fixed 16-cell board array ('empty' | 'white' | 'black')."
+        },
+        "currentPlayer": {
+          "type": "string",
+          "enum": ["white", "black"]
+        },
+        "turnStep": {
+          "type": "string",
+          "enum": ["action", "orbit"]
+        },
+        "turnCount": {
+          "type": "integer"
+        },
+        "supplies": {
+          "$ref": "#/entities/OrbitoSupplies"
+        },
+        "fullBoardOrbitsRemaining": {
+          "type": "integer"
+        },
+        "winner": {
+          "type": "string",
+          "enum": ["white", "black", "draw"]
+        },
+        "lastAction": {
+          "type": "object"
+        },
+        "actionSeq": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "board",
+        "currentPlayer",
+        "turnStep",
+        "turnCount",
+        "supplies",
+        "fullBoardOrbitsRemaining",
+        "winner",
+        "lastAction",
+        "actionSeq"
+      ]
+    },
+    "Room": {
+      "title": "Room",
+      "description": "Orbito 3D multiplayer match room keyed by a 6-character code.",
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z2-9]{6}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "playing", "finished"]
+        },
+        "hostUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "guestUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "white": {
+          "$ref": "#/entities/PlayerSeat"
+        },
+        "black": {
+          "$ref": "#/entities/PlayerSeat"
+        },
+        "game": {
+          "$ref": "#/entities/OrbitoGameState"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "code",
+        "status",
+        "hostUid",
+        "guestUid",
+        "white",
+        "black",
+        "game",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MatchmakingTicket": {
+      "title": "MatchmakingTicket",
+      "description": "Random matchmaking queue ticket keyed by authenticated user UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "nickname": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 18
+        },
+        "status": {
+          "type": "string",
+          "enum": ["waiting", "matched"]
+        },
+        "roomCode": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 6,
+          "pattern": "^[A-Z2-9]{6}$"
+        },
+        "opponentUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "nickname",
+        "status",
+        "roomCode",
+        "opponentUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/rooms/{roomCode}": {
+      "schema": {
+        "$ref": "#/entities/Room"
+      },
+      "description": "Active Orbito 3D multiplayer rooms keyed by 6-character code."
+    },
+    "/matchmaking/{userId}": {
+      "schema": {
+        "$ref": "#/entities/MatchmakingTicket"
+      },
+      "description": "Per-user matchmaking tickets paired atomically into rooms."
+    }
+  }
+}

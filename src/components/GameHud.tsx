@@ -28,6 +28,13 @@ import type {
 import type { RoomSnapshot } from '../network/roomTypes.ts';
 import { MARBLE_SKINS, type MarbleSkinId } from '../three/marbleSkins.ts';
 import type { CameraPreset } from '../three/OrbitoScene.ts';
+import {
+  buildInviteLink,
+  deriveSharedPreviewOrigin,
+  isPrivateDevPreviewOrigin,
+  isShareablePublicOrigin,
+  type OnlineBackendMode,
+} from '../utils/serverConfig.ts';
 
 interface GameHudProps {
   mode: GameMode;
@@ -43,6 +50,7 @@ interface GameHudProps {
   onlineRoom: RoomSnapshot | null;
   mySeat: PlayerColor | null;
   shareBaseUrl: string;
+  backendMode?: OnlineBackendMode;
   onlineNotice: string | null;
   onlineConnectionState?: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
   onlineReconnectAttempt?: number;
@@ -113,6 +121,7 @@ export const GameHud: React.FC<GameHudProps> = ({
   onlineRoom,
   mySeat,
   shareBaseUrl,
+  backendMode = 'server',
   onlineNotice,
   onlineConnectionState = 'idle',
   onlineReconnectAttempt = 0,
@@ -292,7 +301,17 @@ export const GameHud: React.FC<GameHudProps> = ({
   const handleCopyInvite = async () => {
     if (!onlineRoom) return;
     onTapFeedback();
-    const url = `${shareBaseUrl}/?room=${onlineRoom.code}`;
+    const resolvedBase =
+      backendMode === 'firebase' && isPrivateDevPreviewOrigin(shareBaseUrl)
+        ? deriveSharedPreviewOrigin(shareBaseUrl) || shareBaseUrl
+        : shareBaseUrl;
+    if (!isShareablePublicOrigin(resolvedBase)) {
+      onToast?.(
+        `Set a public Hosted Server URL in Settings before sharing links. Code: ${onlineRoom.code}`
+      );
+      return;
+    }
+    const url = buildInviteLink(resolvedBase, onlineRoom.code, backendMode);
     try {
       await navigator.clipboard.writeText(url);
       setCopiedLink(true);

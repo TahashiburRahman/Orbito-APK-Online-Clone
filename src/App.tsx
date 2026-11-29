@@ -1,5 +1,9 @@
+import { App as CapacitorApp } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+import { SplashScreen } from '@capacitor/splash-screen';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertTriangle, Loader2, RefreshCw } from 'lucide-react';
+import { AlertTriangle, DoorOpen, Loader2, RefreshCw } from 'lucide-react';
 import { soundEngine } from './audio/SoundEngine.ts';
 import { GameHud } from './components/GameHud.tsx';
 import { RulesModal } from './components/RulesModal.tsx';
@@ -50,22 +54,22 @@ import {
   updateProfileUsername,
 } from './utils/playerProfile.ts';
 import { formatFriendlyError, getRuntimeLabel } from './utils/runtimeEnv.ts';
+import { parseRoomCodeFromInput } from './utils/serverConfig.ts';
 
 function readInitialRoomCodeFromUrl(): string | null {
   if (typeof window === 'undefined') return null;
-  const params = new URLSearchParams(window.location.search);
-  const raw = params.get('room');
-  if (!raw) return null;
-  const cleaned = raw.trim().toUpperCase();
-  return /^[A-Z2-9]{6}$/.test(cleaned) ? cleaned : null;
+  return parseRoomCodeFromInput(window.location.href);
 }
 
 export default function App() {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<OrbitoSceneController | null>(null);
 
-  const [initialRoomCode] = useState<string | null>(() =>
+  const [initialRoomCode, setInitialRoomCode] = useState<string | null>(() =>
     readInitialRoomCodeFromUrl()
+  );
+  const [pendingSwitchRoomCode, setPendingSwitchRoomCode] = useState<string | null>(
+    null
   );
   const [screen, setScreen] = useState<'title' | 'playing'>('title');
   const [mode, setMode] = useState<GameMode>('pvp');
@@ -153,6 +157,9 @@ export default function App() {
     mode === 'online' && online.room ? online.room.game : localGameState;
 
   useEffect(() => {
+    if (online.room && initialRoomCode === online.room.code) {
+      setInitialRoomCode(null);
+    }
     if (online.room && online.room.status === 'playing') {
       const prev = prevOnlineStateRef.current;
       const curCode = online.room.code;
@@ -189,7 +196,7 @@ export default function App() {
         setScreen('title');
       }
     }
-  }, [online.room, mode, screen, clearMatchTimers]);
+  }, [online.room, initialRoomCode, mode, screen, clearMatchTimers]);
 
   useEffect(() => {
     if (screen !== 'playing') {
@@ -586,6 +593,152 @@ export default function App() {
     };
   }, [screen, mode, aiDifficulty, isAnimating, isPaused, localGameState]);
 
+  // Native Capacitor Android integration: StatusBar, SplashScreen, Deep Links, App Lifecycle & Back Button
+  const nativeBridgeStateRef = useRef({
+    screen,
+    showShop,
+    showRules,
+    showSettings,
+    showStats,
+    isPaused,
+    showWinModal,
+    pendingSwitchRoomCode,
+    activeRoomCode: online.room?.code ?? null,
+    isSearchingRandom: online.isSearchingRandom,
+  });
+  nativeBridgeStateRef.current = {
+    screen,
+    showShop,
+    showRules,
+    showSettings,
+    showStats,
+    isPaused,
+    showWinModal,
+    pendingSwitchRoomCode,
+    activeRoomCode: online.room?.code ?? null,
+    isSearchingRandom: online.isSearchingRandom,
+  };
+
+  const handleIncomingDeepLinkUrl = useCallback(
+    (rawUrl: string | undefined | null) => {
+      const code = parseRoomCodeFromInput(rawUrl);
+      if (!code) return;
+      const state = nativeBridgeStateRef.current;
+      if (state.activeRoomCode === code) {
+        return;
+      }
+      if (state.screen === 'playing' || state.activeRoomCode) {
+        setPendingSwitchRoomCode(code);
+        return;
+      }
+      setInitialRoomCode(code);
+    },
+    []
+  );
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    let active = true;
+
+    void StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+    void StatusBar.setBackgroundColor({ color: '#1A120E' }).catch(() => {});
+    void StatusBar.hide().catch(() => {});
+
+    void CapacitorApp.getLaunchUrl()
+      .then((launch) => {
+        if (active && launch?.url) {
+          handleIncomingDeepLinkUrl(launch.url);
+        }
+      })
+      .catch(() => {});
+
+    const urlHandlePromise = CapacitorApp.addListener('appUrlOpen', (event) => {
+      if (active && event.url) {
+        handleIncomingDeepLinkUrl(event.url);
+      }
+    });
+
+    const stateHandlePromise = CapacitorApp.addListener(
+      'appStateChange',
+      ({ isActive }) => {
+        if (!active) return;
+        soundEngine.setAppActive(isActive);
+        if (isActive) {
+          online.notifyAppResumed();
+        }
+      }
+    );
+
+    const backHandlePromise = CapacitorApp.addListener('backButton', () => {
+      if (!active) return;
+      const st = nativeBridgeStateRef.current;
+      if (st.pendingSwitchRoomCode) {
+        setPendingSwitchRoomCode(null);
+        return;
+      }
+      if (st.showShop) {
+        setShowShop(false);
+        return;
+      }
+      if (st.showRules) {
+        setShowRules(false);
+        return;
+      }
+      if (st.showSettings) {
+        setShowSettings(false);
+        return;
+      }
+      if (st.showStats) {
+        setShowStats(false);
+        return;
+      }
+      if (st.isPaused) {
+        setIsPaused(false);
+        return;
+      }
+      if (st.screen === 'playing') {
+        if (st.showWinModal) {
+          setShowWinModal(false);
+          if (online.room?.status !== 'finished') {
+            online.leaveRoom();
+          }
+          setScreen('title');
+        } else {
+          setIsPaused(true);
+        }
+        return;
+      }
+      if (st.isSearchingRandom) {
+        online.cancelRandomMatch();
+        return;
+      }
+      if (st.activeRoomCode) {
+        online.leaveRoom();
+        return;
+      }
+      void CapacitorApp.exitApp().catch(() => {});
+    });
+
+    const fallbackSplashTimer = window.setTimeout(() => {
+      void SplashScreen.hide().catch(() => {});
+    }, 1200);
+
+    return () => {
+      active = false;
+      window.clearTimeout(fallbackSplashTimer);
+      void urlHandlePromise.then((h) => h.remove()).catch(() => {});
+      void stateHandlePromise.then((h) => h.remove()).catch(() => {});
+      void backHandlePromise.then((h) => h.remove()).catch(() => {});
+    };
+  }, [handleIncomingDeepLinkUrl, online]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    if (sceneStatus === 'ready' || sceneStatus === 'error') {
+      void SplashScreen.hide().catch(() => {});
+    }
+  }, [sceneStatus]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
@@ -597,7 +750,8 @@ export default function App() {
           handleOrbitClick();
         }
       } else if (e.code === 'Escape') {
-        if (showShop) setShowShop(false);
+        if (pendingSwitchRoomCode) setPendingSwitchRoomCode(null);
+        else if (showShop) setShowShop(false);
         else if (showRules) setShowRules(false);
         else if (showSettings) setShowSettings(false);
         else if (showStats) setShowStats(false);
@@ -610,6 +764,7 @@ export default function App() {
     screen,
     canInteract,
     effectiveGameState.turnStep,
+    pendingSwitchRoomCode,
     showShop,
     showRules,
     showSettings,
@@ -914,6 +1069,7 @@ export default function App() {
           onlineRoom={online.room}
           mySeat={online.mySeat}
           shareBaseUrl={online.shareBaseUrl}
+          backendMode={online.backendMode}
           onlineNotice={online.notice}
           onlineConnectionState={online.connectionState}
           onlineReconnectAttempt={online.reconnectAttempt}
@@ -984,6 +1140,12 @@ export default function App() {
         activeServerOrigin={online.activeServerOrigin}
         isCustomServer={online.isCustomServer}
         onSetHostedServerUrl={online.setCustomServerUrl}
+        backendMode={online.backendMode}
+        onSetBackendMode={online.setBackendMode}
+        firebaseAvailable={online.firebaseAvailable}
+        firebaseUser={online.firebaseUser}
+        onSignInGoogle={online.signInWithGoogle}
+        onSignOutGoogle={online.signOutGoogle}
         onToast={showToast}
         onClose={() => setShowSettings(false)}
       />
@@ -1015,6 +1177,68 @@ export default function App() {
         open={showRules}
         onClose={() => setShowRules(false)}
       />
+
+      {/* Invite Switch Confirmation Modal (protects active matches from abrupt deep-link overwrite) */}
+      {pendingSwitchRoomCode && (
+        <div
+          className="pointer-events-auto fixed inset-0 z-[70] flex items-center justify-center bg-black/75 p-4 animate-orbito-fade"
+          onClick={() => setPendingSwitchRoomCode(null)}
+        >
+          <div
+            className="wood-panel w-full max-w-xs rounded-3xl border border-[#E8C8A0]/20 p-6 text-center shadow-2xl animate-orbito-slide-up"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl border border-[#DDA35D]/40 bg-[#C84E32]/20 text-[#DDA35D]">
+              <DoorOpen className="h-5 w-5" />
+            </div>
+            <h2
+              className="mt-3 text-base font-bold tracking-wider text-[#FAF3EA] uppercase"
+              style={{ fontFamily: 'var(--font-display)' }}
+            >
+              Join Invited Room?
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-[#DFCBBB]">
+              You opened an invite for room{' '}
+              <span className="font-mono font-bold text-[#FAF3EA]">
+                {pendingSwitchRoomCode}
+              </span>
+              . Leave your current match and join it?
+            </p>
+            <div className="mt-5 flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  triggerUiFeedback();
+                  setPendingSwitchRoomCode(null);
+                }}
+                className="flex-1 rounded-2xl border border-[#E8C8A0]/15 bg-[#FAF3EA]/5 py-2.5 text-xs font-semibold text-[#FAF3EA] transition active:scale-95"
+              >
+                Stay Here
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetCode = pendingSwitchRoomCode;
+                  triggerUiFeedback();
+                  setPendingSwitchRoomCode(null);
+                  clearMatchTimers();
+                  if (online.room) {
+                    online.leaveRoom();
+                  }
+                  setIsPaused(false);
+                  setShowWinModal(false);
+                  setScreen('title');
+                  setInitialRoomCode(targetCode);
+                }}
+                className="flex-1 rounded-2xl bg-gradient-to-r from-[#B8442C] to-[#D45D3E] py-2.5 text-xs font-bold text-[#FAF3EA] transition active:scale-95"
+              >
+                Switch &amp; Join
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <OfflineIndicator />
     </div>
   );

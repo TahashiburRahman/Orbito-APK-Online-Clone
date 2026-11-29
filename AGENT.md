@@ -9,7 +9,10 @@ This file documents the architecture, invariants, and verification workflow for 
 - **Runtime**: Full-stack TypeScript app running Express + WebSocket (`ws`) in `server.ts` on port `3000`.
   - Development (`npm run dev`): `tsx server.ts` mounts Vite (`middlewareMode: true`, HMR disabled via `DISABLE_HMR=true`).
   - Production (`npm run build && NODE_ENV=production npm start`): Serves `dist/` from `server.ts` with SPA fallback.
-- **Game Engine (`src/game/`)**: Pure, deterministic state machine shared identically by client (`App.tsx`, `ai.ts`) and authoritative multiplayer server (`server.ts`).
+- **Dual Online Multiplayer Backends (`src/network/useOnlineRoom.ts`)**:
+  - **Firebase Mini Server** (`src/firebase/firebaseClient.ts`, `src/network/firebaseRoomService.ts`): Default on Web for team pitches; uses Google Sign-In (`signInWithPopup`) + Cloud Firestore transactions (`runTransaction`), live `onSnapshot` listeners, and `firestore.rules` (backed by `firebase-blueprint.json` + `eslint.config.mjs`).
+  - **Dedicated Node/WS Server** (`server.ts`): Preserved side-by-side (`Settings → Online Server`) for Cloud Run / company server hosting and standalone `Orbito-3D.apk` builds.
+- **Game Engine (`src/game/`)**: Pure, deterministic state machine shared identically by client (`App.tsx`, `ai.ts`, `firebaseRoomService.ts`) and authoritative WebSocket server (`server.ts`).
 - **3D Renderer (`src/three/`)**: Vanilla Three.js (`OrbitoSceneController`) isolated inside a single `<div ref={mountRef} />` in `App.tsx`. UI overlays sit in sibling layers without `backdrop-filter`.
 - **Client Persistence (`src/utils/playerProfile.ts`, `src/three/boardThemes.ts`)**: `localStorage` stores player nickname, XP, Orbito Coins, match stats, owned/equipped Board Skins, and owned/equipped Marble Skins.
 
@@ -36,12 +39,13 @@ This file documents the architecture, invariants, and verification workflow for 
    - `exportBoardGlb()` must strip non-board helper meshes (`SlotIndicator_*`, `CentralButtonOrbitReadyRing`) from cloned groups.
    - Keep `webglcontextlost` / `webglcontextrestored` handlers and `AppErrorBoundary` (`src/components/AppErrorBoundary.tsx`) intact so Web and Android WebView builds display actionable loading and recovery UI.
 
-4. **PWA & Android APK Readiness**
+4. **PWA, Native Android APK (`android/`) & Deep Linking**
    - `vite.config.ts` generates the Web App Manifest and Workbox Service Worker (`devOptions.enabled: true`).
    - Keep `assets/aistudio/**` in `workbox.globIgnores` so chat reference PNGs are never precached into the offline APK bundle.
-   - Keep `/api/`, `/ws`, and `/.well-known/` in `workbox.navigateFallbackDenylist`.
-   - `src/network/useOnlineRoom.ts` and `src/utils/serverConfig.ts` resolve a single hosted server origin (`localStorage` override → `VITE_SERVER_URL` → `window.location.origin`), verify rooms via `GET /api/rooms/:code`, persist reconnect tokens in `sessionStorage`, and ensure Web/preview/APK share one hosted server & public `?room=CODE` invite URLs.
-   - `server.ts` serves `/.well-known/assetlinks.json` (configured via `ANDROID_PACKAGE_NAME` and `ANDROID_SHA256_FINGERPRINT`) and CORS headers (`GET, OPTIONS`) on `/api/*`.
+   - Keep `/api/`, `/ws`, `/.well-known/`, `/join`, and `/join/` in `workbox.navigateFallbackDenylist`.
+   - `src/utils/serverConfig.ts` & `src/network/useOnlineRoom.ts` resolve a single hosted server origin (`localStorage` override → `VITE_SERVER_URL` → `window.location.origin`), send periodic JSON `ping`/`pong` heartbeats + background-resume probes, persist reconnect tokens across both `sessionStorage` and short-TTL `localStorage` for APK restarts, and build canonical `https://<domain>/join/<CODE>` WhatsApp invite links (blocking silent sharing of `localhost`, private LAN IPs, or `ais-dev-` preview hosts).
+   - `server.ts` serves WebSocket `ping`/`pong` heartbeats (`30s`), atomic JSON room snapshots across graceful shutdowns, `/.well-known/assetlinks.json`, `/api/config` (`shareBaseUrl`, `apkDownloadUrl`), and the SSR mobile fallback landing page at `/join/:code`.
+   - `android/` houses the full Capacitor Gradle project (`com.orbito3d.app`, `minSdkVersion = 28`, verified HTTPS App Links + `orbito://join/` custom scheme, immersive fullscreen `MainActivity.java`, and release signing outputting `Orbito-3D.apk` via `.github/workflows/build-android.yml`).
 
 ---
 
@@ -56,6 +60,7 @@ This file documents the architecture, invariants, and verification workflow for 
 ## 4. Verification Checklist Before Finishing Changes
 
 1. Run TypeScript check: `npm run lint` (`tsc --noEmit`) — must pass with 0 errors.
-2. Run production build: `npm run build` (`vite build`) — must succeed and emit `dist/sw.js` and `dist/manifest.webmanifest`.
-3. Confirm `server.ts` compiles/starts cleanly on port `3000` (`npm run dev`).
-4. Verify no unused exports/imports or uncleaned timers were introduced.
+2. Run Firestore rules lint: `npx eslint firestore.rules` — must pass with 0 errors/warnings.
+3. Run production build: `npm run build` (`vite build`) — must succeed and emit `dist/sw.js` and `dist/manifest.webmanifest`.
+4. Confirm `server.ts` compiles/starts cleanly on port `3000` (`npm run dev`).
+5. Verify no unused exports/imports or uncleaned timers were introduced.

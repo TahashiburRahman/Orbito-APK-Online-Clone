@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Orbito 3D</string>
+    <string name="title_activity_main">Orbito 3D</string>
+    <string name="package_name">com.orbito3d.app</string>
+    <string name="custom_url_scheme">orbito</string>
+</resources>

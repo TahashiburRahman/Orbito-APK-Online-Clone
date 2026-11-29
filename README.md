@@ -1,6 +1,6 @@
 # Orbito 3D
 
-A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbito** board (`176 × 176 mm` rounded square geometry, directional teardrop slots, concentric counterclockwise outer 12-slot and inner 4-slot orbits, spring-hinged slot flaps, and central push plunger).
+A tactile 3D web and Android strategy board game modeled after the **FlexiQ Orbito** board (`176 × 176 mm` rounded square geometry, directional teardrop slots, concentric counterclockwise outer 12-slot and inner 4-slot orbits, spring-hinged slot flaps, and central push plunger).
 
 ---
 
@@ -27,19 +27,21 @@ A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbit
   - Real-time **`.glb` export** from Settings (`Export 3D Board`).
   - Camera drag-orbit, zoom, and quick **3D / Top-Down** camera toggle.
 - **Game Modes**
-  - **Pass Phone**: Local 2-player match on the same device (works offline).
+  - **Pass Phone**: Local 2-player match on the same device (works 100% offline).
   - **VS (Online & Bot)**:
-    - **VS Online**: Live random matchmaking queue over WebSockets (`/ws`).
+    - **VS Online**: Live random matchmaking queue running on **Firebase Mini Server** (Cloud Firestore + Google Auth) or your **Dedicated Node/WebSocket Server** (`server.ts`).
     - **VS Bot**: Offline AI with **Easy**, **Medium**, and **Hard** (alpha-beta lookahead) tiers.
-  - **Create Room**: Private 6-character room codes, shareable `?room=CODE` invite links, reconnect tokens, and alternating-color rematches.
+  - **Create Room & Join Room**: Private 6-character room codes, shareable invite links (`/?room=CODE` on Firebase or `/join/:code` on Dedicated Server), **Share on WhatsApp**, copy buttons, auto-reconnect, and alternating-color rematches.
+- **Dual Online Backend (Pitch Mode → Company Server)**
+  - **Firebase Mini Server (Default on Web)**: Zero dedicated server VM required — uses Google Cloud Firestore (`ai-studio-orbito3d-...`) + Google Sign-In so you can demo live multiplayer to your boss or team on the Spark free tier immediately.
+  - **Dedicated Node/WS Server (`server.ts`)**: Full Express + WebSocket authoritative server preserved side-by-side (`Settings → Online Server → Dedicated Server`) for instant migration once your company server is provisioned.
 - **Shop, Coins & Progression**
   - Earn **Orbito Coins** (`+60` win, `+30` draw, `+20` loss) and XP after every match.
   - **6 Antique Wood Board Skins**: Classic Terracotta, Ocean Blue, Forest Green (starters), plus Royal Walnut, Nordic Birch, and Obsidian Ash.
   - **6 Marble Skins**: Classic Glass (starter), Alabaster & Onyx, Pearl & Sapphire, Jade & Amber, Rose & Hematite, and Platinum & 24K Gold.
-- **Audio, Haptics & Offline PWA / Android APK**
+- **Audio, Haptics, PWA & Standalone Android APK**
   - Procedural Web Audio SFX (marble tink, slide, mechanical ratchet orbit, win chime) and ambient melody with automatic background suspend on tab/app switch.
-  - Optional vibration haptics on supported mobile devices.
-  - Installable PWA with Workbox offline caching (`vite-plugin-pwa`) and Android APK readiness via TWA/PWABuilder or Capacitor.
+  - Native Android project (`android/`) built with Capacitor (`com.orbito3d.app`, Android 9.0+ / SDK 28), hardware back button, immersive edge-to-edge UI, `@capacitor/haptics`, `@capacitor/share`, Android App Links, and offline asset bundling (`Orbito-3D.apk`).
 
 ---
 
@@ -56,25 +58,96 @@ A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbit
 
 ---
 
+## Firebase Mini Server Architecture & Setup (Pitch Mode)
+
+Orbito 3D includes a complete **Firebase Firestore + Google Authentication** multiplayer backend alongside `server.ts`, making it ready for company pitches and 10+ concurrent demo players with zero VM maintenance.
+
+### What Was Added for Firebase
+
+| File | Purpose |
+| --- | --- |
+| `firebase-applet-config.json` | Public Firebase Web SDK client configuration (`projectId`, `apiKey`, `firestoreDatabaseId`, `authDomain`). Note: Firebase Web API keys are public client identifiers (not private Admin secrets), protected by `firestore.rules`. |
+| `firebase-blueprint.json` | JSON Schema Blueprint IR defining `/rooms/{roomCode}` and `/matchmaking/{userId}` document shapes and constraints. |
+| `firestore.rules` | Hardened Firestore Security Rules enforcing Google-verified auth, default-deny safety net, bounded 16-cell board arrays, strict field allowlists (`hasOnly`), active-turn ownership checks, monotonic `actionSeq`, terminal win locks, 2-player swapped-seat rematches, and atomic `getAfter()` matchmaking transactions. |
+| `eslint.config.mjs` | ESLint flat config using `@firebase/eslint-plugin-security-rules` to validate `firestore.rules` syntax and security patterns. |
+| `security_spec.md` | Security invariants and 12 adversarial ("Dirty Dozen") payload cases audited against `firestore.rules`. |
+| `src/firebase/firebaseClient.ts` | Firebase SDK bootstrap (`getFirestore(app, firebaseConfig.firestoreDatabaseId)`), startup `testConnection()`, `signInWithPopup` Google Auth helpers, and structured `handleFirestoreError` / quota & offline error formatters. |
+| `src/network/firebaseRoomService.ts` | Transactional Firestore multiplayer engine: private room create/join/lookup, `onSnapshot` live sync, matchmaking queue pairing, turn & Orbit validation (`src/game/rules.ts`), presence tracking, and alternating-color rematches. |
+| `src/network/useOnlineRoom.ts` | Unified hook switching cleanly between **Firebase Mini Server** and **Dedicated WS Server (`server.ts`)**. |
+
+### How Firebase Pitch Multiplayer Works
+
+1. **Web Default (`Firebase Mini`)**: On Web/PWA builds, Orbito 3D defaults to **Firebase Mini Server** (configurable anytime in **Settings → Online Server**).
+2. **Google Sign-In (`signInWithPopup`)**: When clicking **Create Room**, **Join Room**, **VS Online**, or opening a room invite link, players sign in with Google once.
+3. **Shareable Pitch Links**: Creating a room writes `/rooms/{CODE}` in Cloud Firestore and generates a shareable `https://<your-app-origin>/?room=CODE` link (automatically using the public Shared App URL if hosted from a private preview). Both players share the same Cloud Firestore project in real time.
+4. **Matchmaking & Room Lifecycle**:
+   - **VS Online** pairs two players via an atomic Firestore transaction across `/matchmaking/{uid}` and `/rooms/{CODE}`.
+   - **Every Turn & Orbit** uses `runTransaction` + `src/game/rules.ts` + Firestore rules validating active turn player UID and `actionSeq + 1`.
+   - **Rematch** swaps White/Black seats atomically once both players tap Rematch.
+5. **Quota & Scale (Spark Free Tier)**:
+   - Firestore Spark free tier covers demo/pitch traffic comfortably for 10+ players. If a daily Spark limit is ever reached, the UI shows an explicit explanation and upgrade link, or you can immediately flip **Settings → Online Server → Dedicated Server**.
+   - *(Note for Android APK)*: Because Android WebViews block browser Google Sign-In popups by default, keep **Dedicated Server (`server.ts`)** as the default for standalone `Orbito-3D.apk` builds or deploy `server.ts` on Cloud Run once your company approves server hosting!
+
+### Setting Up or Modifying Firebase Rules Yourself
+
+If you modify `firestore.rules` or deploy to your own Firebase project:
+
+```bash
+# 1. Install dependencies (includes @firebase/eslint-plugin-security-rules)
+npm install
+
+# 2. Lint firestore.rules for syntax & security errors
+npx eslint firestore.rules
+
+# 3. (If deploying via Firebase CLI to your own project)
+npm install -g firebase-tools
+firebase login
+firebase use <your-firebase-project-id>
+firebase deploy --only firestore:rules
+```
+
+*(Ensure **Google** sign-in provider is enabled in Firebase Console → Authentication → Sign-in method, and your Web domain is added under **Authorized domains**.)*
+
+### Switching to a Dedicated Company Server Later
+
+When your boss approves dedicated infrastructure, zero code rewrite is required:
+
+1. Deploy `server.ts` (Dockerfile included) to Cloud Run, Fly.io, Railway, or a company VPS.
+2. Either:
+   - Tap **Settings → Online Server → Dedicated Server** inside the app and enter `https://your-company-server.com`, **or**
+   - Build Web / `Orbito-3D.apk` with `VITE_SERVER_URL=https://your-company-server.com`.
+
+---
+
 ## Project Structure
 
 ```text
-├── server.ts                  # Express + WebSocket multiplayer server, health/config & TWA assetlinks
+├── server.ts                  # Express + WebSocket multiplayer server, /join/:code SSR, assetlinks & health
+├── firebase-applet-config.json # Firebase public client SDK config
+├── firebase-blueprint.json    # Firestore data schema blueprint IR
+├── firestore.rules            # Hardened Firestore security rules for rooms & matchmaking
+├── eslint.config.mjs          # ESLint config validating firestore.rules
+├── security_spec.md           # Firestore invariants & adversarial test spec
 ├── vite.config.ts             # Vite + Tailwind + VitePWA manifest & Workbox offline caching
-├── capacitor.config.json      # Capacitor wrapper config pointing to dist/ for offline APK builds
-├── index.html                 # Entry HTML with mobile viewport, theme-color, and iOS/Android tags
+├── capacitor.config.json      # Capacitor Android config (com.orbito3d.app, dist/)
+├── Dockerfile                 # Multi-stage container image for dedicated company Node/WS server
+├── .github/workflows/build-android.yml # Zero-secret CI workflow building Orbito-3D.apk
+├── android/                   # Complete Capacitor Gradle project (minSdk 28, icons, splash, App Links)
 ├── docs/screenshots/          # Gameplay and UI screenshots displayed in README.md
 ├── public/                    # PWA icons (192x192, 512x512, maskable 512x512, apple-touch-icon, SVG)
 └── src/
-    ├── App.tsx                # Root state coordinator, match lifecycle, audio/haptics/profile wiring
+    ├── App.tsx                # Root state coordinator, Capacitor lifecycle/back-button, WebGL recovery
+    ├── firebase/
+    │   └── firebaseClient.ts  # Firebase app/auth/firestore init, testConnection, structured error handler
     ├── audio/SoundEngine.ts   # Procedural Web Audio SFX + ambient chord/bell pad
     ├── game/
     │   ├── types.ts           # Core game state and action types
     │   ├── rules.ts           # Counterclockwise orbit rules, legal moves, win/draw evaluation
     │   └── ai.ts              # Easy / Medium / Hard Orbito AI
     ├── network/
-    │   ├── roomTypes.ts       # WebSocket protocol message schemas
-    │   └── useOnlineRoom.ts   # Reconnecting WS room + random matchmaking hook (supports VITE_SERVER_URL)
+    │   ├── roomTypes.ts       # Shared RoomSnapshot & WebSocket protocol message schemas
+    │   ├── firebaseRoomService.ts # Transactional Firestore rooms & matchmaking implementation
+    │   └── useOnlineRoom.ts   # Unified Firebase Mini Server + Dedicated WS Server hook
     ├── pwa/
     │   ├── PWAInstallButton.tsx
     │   ├── OfflineIndicator.tsx
@@ -91,13 +164,13 @@ A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbit
     │   ├── haptics.ts
     │   ├── playerProfile.ts   # LocalStorage profile, XP/levels, Orbito Coins, skin ownership
     │   ├── runtimeEnv.ts      # Web / PWA / Capacitor APK runtime detection & error formatting
-    │   └── serverConfig.ts    # Hosted server URL resolution, health checks & room sessionStorage
+    │   └── serverConfig.ts    # Backend mode preference, hosted server URL checks & session recovery
     └── components/
         ├── AppErrorBoundary.tsx # React crash fallback with cache-reset & reload recovery
         ├── TitleScreen.tsx    # Top avatar/XP/coins bar, unified VS modal, room lobby, Shop tray
         ├── GameHud.tsx        # Turn indicators, supply pips, Orbit bar, reconnect/error banners
         ├── ShopModal.tsx      # Board & Marble skin store
-        ├── SettingsDrawer.tsx # Skin quick-switch, audio/vibration toggles, GLB export
+        ├── SettingsDrawer.tsx # Skins, audio/vibration toggles, Firebase/Server switcher, GLB export
         ├── StatsModal.tsx
         ├── RulesModal.tsx
         └── WinOverlay.tsx
@@ -113,10 +186,13 @@ npm install
 
 # Run full-stack dev server (Express + WebSocket + Vite middleware on port 3000)
 npm run dev
-# Then open http://localhost:3000 in your browser (do not use http://0.0.0.0:3000)
+# Open http://localhost:3000 in your browser (do not use http://0.0.0.0:3000)
 
 # Type-check with TypeScript
 npm run lint
+
+# Validate Firestore security rules with ESLint
+npx eslint firestore.rules
 
 # Build production frontend bundle + PWA service worker into dist/
 npm run build
@@ -132,47 +208,54 @@ NODE_ENV=production npm start
 
 ### Environment Variables (`.env.example`)
 
+*(Zero secrets are stored in git — copy `.env.example` to `.env` locally or configure via your cloud host.)*
+
 | Variable | Purpose |
 | --- | --- |
-| `APP_URL` / `PUBLIC_SERVER_URL` | Public HTTPS origin used to generate `?room=CODE` invite links (`GET /api/config`). |
-| `VITE_SERVER_URL` | Hosted backend origin baked into Web & Capacitor/WebView APK `dist/` builds so `VS Online` & `Create Room` connect to one shared server (also editable at runtime in **Settings → Online Server**). |
-| `ANDROID_PACKAGE_NAME` | Android application ID (e.g. `com.orbito3d.app`) served at `/.well-known/assetlinks.json`. |
-| `ANDROID_SHA256_FINGERPRINT` | Comma-separated SHA-256 signing certificate fingerprints for fullscreen TWA APK verification. |
+| `APP_URL` / `PUBLIC_SERVER_URL` | Public HTTPS origin used to generate `/join/:code` WhatsApp invite links (`GET /api/config`) when using Dedicated Server mode. |
+| `VITE_SERVER_URL` | Optional public HTTPS backend URL baked into Web & Android APK `dist/` builds (`npm run build`). |
+| `APK_DOWNLOAD_URL` / `GITHUB_REPO` | Optional release download URL shown on `/join/:code` for friends who do not have `Orbito-3D.apk` installed yet. |
+| `ANDROID_PACKAGE_NAME` | Android package ID (`com.orbito3d.app`) served at `/.well-known/assetlinks.json`. |
+| `ANDROID_SHA256_FINGERPRINT` | Comma-separated SHA-256 signing certificate fingerprints for verified Android App Links (`/join/:code`). |
+| `ALLOWED_ORIGINS` | Optional extra browser origins allowed for CORS/WebSockets (`https://localhost` / `capacitor://localhost` are always allowed). |
+| `DATA_DIR` | Optional writable folder path for persisting active WS room snapshots across restarts. |
 
 ---
 
-## Building an Android APK
+## Building `Orbito-3D.apk` & Deploying Dedicated Server
 
-The project is pre-configured for both **Trusted Web Activity (TWA / PWABuilder)** and **Capacitor** APK packaging:
+The native Android project lives in `android/` (`com.orbito3d.app`, minimum Android 9.0 / SDK 28, fullscreen immersive, bundled `dist/` for 100% offline Pass Phone & VS Bot play).
 
-### Option A — Trusted Web Activity (TWA via PWABuilder or Bubblewrap)
+### Where Is `Orbito-3D.apk`?
 
-Best when deploying the app on HTTPS so online multiplayer, auto-updates, and PWA assets work seamlessly:
+Because Java JDK / Android SDK build tools run in GitHub Actions or local Android Studio, the compiled `.apk` binary is **generated by the build pipeline** (never checked into git as a stale binary):
 
-1. Deploy the server (`npm run build && NODE_ENV=production npm start`) on an HTTPS domain.
-2. Set `ANDROID_PACKAGE_NAME` and `ANDROID_SHA256_FINGERPRINT` in your server environment so `https://<your-domain>/.well-known/assetlinks.json` verifies fullscreen launch (no Chrome URL bar).
-3. Package via [PWABuilder](https://www.pwabuilder.com/) or Bubblewrap CLI:
+1. **GitHub Actions (No Secrets Required)**:
+   - Push this repo to GitHub.
+   - Open **Actions → Build Orbito 3D Android APK → Run workflow**.
+   - *(Optional)* Enter your Cloud Run / company server URL in `server_url` and click **Run workflow**.
+   - Download the **`Orbito-3D-APK`** artifact zip — inside is **`Orbito-3D.apk`**, ready to send via WhatsApp!
+2. **Local Android Studio / Gradle**:
    ```bash
-   npx @bubblewrap/cli init --manifest="https://<your-domain>/manifest.webmanifest"
-   npx @bubblewrap/cli build
+   npm run cap:sync
+   cd android
+   ./gradlew assembleRelease   # outputs android/app/build/outputs/apk/release/Orbito-3D.apk
+   # or for quick debug testing:
+   ./gradlew assembleDebug     # outputs android/app/build/outputs/apk/debug/Orbito-3D.apk
    ```
-4. Install or sign the generated `app-release-signed.apk`.
 
-### Option B — Offline Standalone APK (Capacitor + Android Studio)
+### Deploying the Dedicated Company Server (`server.ts` on Cloud Run)
 
-Best for an offline-capable standalone APK containing the bundled `dist/` assets (`Pass Phone`, `VS Bot`, `Shop`, and 3D board work with zero network):
+```bash
+gcloud run deploy orbito3d-server \
+  --source . \
+  --region us-central1 \
+  --allow-unauthenticated \
+  --port 3000 \
+  --timeout 3600 \
+  --max-instances 1 \
+  --session-affinity \
+  --set-env-vars "NODE_ENV=production,ANDROID_PACKAGE_NAME=com.orbito3d.app"
+```
 
-1. Build the production bundle (optionally set `VITE_SERVER_URL=https://<your-hosted-server>` so `VS Online` also works from inside the APK):
-   ```bash
-   VITE_SERVER_URL="https://<your-hosted-server>" npm run build
-   ```
-2. Initialize Capacitor Android once (`capacitor.config.json` is already configured with `webDir: "dist"`):
-   ```bash
-   npm install @capacitor/core @capacitor/cli @capacitor/android
-   npx cap add android
-   npx cap sync android
-   ```
-3. Build the APK via Android Studio (`npx cap open android`) or Gradle:
-   ```bash
-   cd android && ./gradlew assembleRelease
-   ```
+After deploying, set `PUBLIC_SERVER_URL` & `ANDROID_SHA256_FINGERPRINT` on the service so WhatsApp `/join/:code` App Links open `Orbito-3D.apk` directly on Android phones.

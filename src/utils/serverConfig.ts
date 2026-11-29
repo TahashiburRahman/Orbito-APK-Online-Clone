@@ -1,13 +1,119 @@
+import { isFirebaseConfigured } from '../firebase/firebaseClient.ts';
 import { isNativeApkShell } from './runtimeEnv.ts';
 
 const SERVER_URL_STORAGE_KEY = 'orbito3d.hostedServerUrl';
+const BACKEND_MODE_STORAGE_KEY = 'orbito3d.onlineBackendMode';
 const ROOM_SESSION_STORAGE_KEY = 'orbito3d.activeRoomSession';
+const ROOM_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
+const ROOM_CODE_REGEX = /^[A-Z2-9]{6}$/;
+
+export type OnlineBackendMode = 'firebase' | 'server';
+
+export function loadSavedBackendMode(): OnlineBackendMode | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(BACKEND_MODE_STORAGE_KEY);
+    if (raw === 'firebase' || raw === 'server') {
+      if (raw === 'firebase' && !isFirebaseConfigured) return 'server';
+      return raw;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveBackendMode(mode: OnlineBackendMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(BACKEND_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage restriction
+  }
+}
+
+export function resolveDefaultBackendMode(): OnlineBackendMode {
+  const saved = loadSavedBackendMode();
+  if (saved) return saved;
+  if (isNativeApkShell()) {
+    return 'server';
+  }
+  if (isFirebaseConfigured) {
+    return 'firebase';
+  }
+  return 'server';
+}
 
 export interface ActiveRoomSession {
   code: string;
   sessionToken: string;
   nickname: string;
   serverOrigin: string;
+  savedAt?: number;
+}
+
+export function isValidRoomCode(raw: string): boolean {
+  return ROOM_CODE_REGEX.test(raw.trim().toUpperCase());
+}
+
+/**
+ * Extracts a 6-character Orbito room code from a raw code OR invite URL:
+ * - "AB12CD"
+ * - "https://example.com/join/AB12CD"
+ * - "https://example.com/?room=AB12CD"
+ * - "orbito://join/AB12CD"
+ */
+export function parseRoomCodeFromInput(raw: string | null | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const direct = trimmed.toUpperCase();
+  if (ROOM_CODE_REGEX.test(direct)) {
+    return direct;
+  }
+
+  // Handle custom orbito://join/CODE or https://.../join/CODE or ?room=CODE
+  try {
+    const parsed = new URL(trimmed);
+    const paramCode = parsed.searchParams.get('room')?.trim().toUpperCase();
+    if (paramCode && ROOM_CODE_REGEX.test(paramCode)) {
+      return paramCode;
+    }
+
+    const segments = parsed.pathname
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    // orbito://join/AB12CD parses with host="join" and pathname="/AB12CD"
+    if (parsed.protocol === 'orbito:' && parsed.hostname.toLowerCase() === 'join') {
+      const candidate = segments[0]?.toUpperCase();
+      if (candidate && ROOM_CODE_REGEX.test(candidate)) {
+        return candidate;
+      }
+    }
+
+    const joinIndex = segments.findIndex((seg) => seg.toLowerCase() === 'join');
+    if (joinIndex !== -1 && segments[joinIndex + 1]) {
+      const candidate = segments[joinIndex + 1].toUpperCase();
+      if (ROOM_CODE_REGEX.test(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Fallback regex extraction for partial pasted links
+    const pathMatch = trimmed.match(/\/join\/([A-Za-z0-9]{6})(?:[/?#]|$)/);
+    if (pathMatch?.[1] && ROOM_CODE_REGEX.test(pathMatch[1].toUpperCase())) {
+      return pathMatch[1].toUpperCase();
+    }
+    const queryMatch = trimmed.match(/[?&]room=([A-Za-z0-9]{6})(?:[&#]|$)/i);
+    if (queryMatch?.[1] && ROOM_CODE_REGEX.test(queryMatch[1].toUpperCase())) {
+      return queryMatch[1].toUpperCase();
+    }
+  }
+
+  return null;
 }
 
 export function getBuiltInServerUrl(): string {
@@ -94,6 +200,82 @@ export function isPrivateDevPreviewOrigin(origin: string): boolean {
   }
 }
 
+export function isLocalOrPrivateOrigin(origin: string): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return true;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host.endsWith('.local')
+    ) {
+      return true;
+    }
+    if (
+      /^10\.\d+\.\d+\.\d+$/.test(host) ||
+      /^192\.168\.\d+\.\d+$/.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)
+    ) {
+      return true;
+    }
+    return isPrivateDevPreviewOrigin(origin);
+  } catch {
+    return true;
+  }
+}
+
+export function isShareablePublicOrigin(origin: string): boolean {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return !isLocalOrPrivateOrigin(origin);
+  } catch {
+    return false;
+  }
+}
+
+export function buildInviteLink(
+  shareBaseUrl: string,
+  roomCode: string,
+  backendMode: OnlineBackendMode = 'server'
+): string {
+  const cleanBase = shareBaseUrl.trim().replace(/\/+$/, '');
+  const cleanCode = roomCode.trim().toUpperCase();
+  if (!cleanBase || !cleanCode) return '';
+  if (backendMode === 'firebase') {
+    return `${cleanBase}/?room=${encodeURIComponent(cleanCode)}`;
+  }
+  return `${cleanBase}/join/${encodeURIComponent(cleanCode)}`;
+}
+
+export function buildWhatsAppInviteMessage(
+  roomCode: string,
+  inviteUrl: string
+): string {
+  const cleanCode = roomCode.trim().toUpperCase();
+  return [
+    "🎮 Let's play Orbito 3D!",
+    '',
+    "I've created a private room. Join me and let's see who wins!",
+    '',
+    `Room Code: ${cleanCode}`,
+    '',
+    'Tap here to join the game:',
+    inviteUrl,
+  ].join('\n');
+}
+
+export function buildWhatsAppShareHref(message: string): string {
+  return `https://wa.me/?text=${encodeURIComponent(message)}`;
+}
+
 export function deriveSharedPreviewOrigin(origin: string): string | null {
   if (!origin) return null;
   try {
@@ -116,13 +298,19 @@ export function formatHostLabel(origin: string): string {
 
 export function saveActiveRoomSession(session: ActiveRoomSession): void {
   if (typeof window === 'undefined') return;
+  const payload = JSON.stringify({
+    ...session,
+    savedAt: Date.now(),
+  } satisfies ActiveRoomSession);
   try {
-    window.sessionStorage.setItem(
-      ROOM_SESSION_STORAGE_KEY,
-      JSON.stringify(session)
-    );
+    window.sessionStorage.setItem(ROOM_SESSION_STORAGE_KEY, payload);
   } catch {
     // Ignore sessionStorage restrictions
+  }
+  try {
+    window.localStorage.setItem(ROOM_SESSION_STORAGE_KEY, payload);
+  } catch {
+    // Ignore localStorage restrictions
   }
 }
 
@@ -130,28 +318,40 @@ export function loadActiveRoomSession(
   expectedServerOrigin: string
 ): ActiveRoomSession | null {
   if (typeof window === 'undefined') return null;
-  try {
-    const raw = window.sessionStorage.getItem(ROOM_SESSION_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<ActiveRoomSession>;
-    if (
-      typeof parsed.code !== 'string' ||
-      typeof parsed.sessionToken !== 'string' ||
-      typeof parsed.nickname !== 'string' ||
-      typeof parsed.serverOrigin !== 'string'
-    ) {
+
+  const tryRead = (storage: Storage): ActiveRoomSession | null => {
+    try {
+      const raw = storage.getItem(ROOM_SESSION_STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<ActiveRoomSession>;
+      if (
+        typeof parsed.code !== 'string' ||
+        typeof parsed.sessionToken !== 'string' ||
+        typeof parsed.nickname !== 'string' ||
+        typeof parsed.serverOrigin !== 'string'
+      ) {
+        return null;
+      }
+      if (
+        typeof parsed.savedAt === 'number' &&
+        Date.now() - parsed.savedAt > ROOM_SESSION_MAX_AGE_MS
+      ) {
+        return null;
+      }
+      if (parsed.serverOrigin !== expectedServerOrigin) return null;
+      return {
+        code: parsed.code,
+        sessionToken: parsed.sessionToken,
+        nickname: parsed.nickname,
+        serverOrigin: parsed.serverOrigin,
+        savedAt: parsed.savedAt,
+      };
+    } catch {
       return null;
     }
-    if (parsed.serverOrigin !== expectedServerOrigin) return null;
-    return {
-      code: parsed.code,
-      sessionToken: parsed.sessionToken,
-      nickname: parsed.nickname,
-      serverOrigin: parsed.serverOrigin,
-    };
-  } catch {
-    return null;
-  }
+  };
+
+  return tryRead(window.sessionStorage) ?? tryRead(window.localStorage);
 }
 
 export function clearActiveRoomSession(): void {
@@ -161,12 +361,18 @@ export function clearActiveRoomSession(): void {
   } catch {
     // Ignore sessionStorage errors
   }
+  try {
+    window.localStorage.removeItem(ROOM_SESSION_STORAGE_KEY);
+  } catch {
+    // Ignore localStorage errors
+  }
 }
 
 export async function testHostedServerHealth(serverOrigin: string): Promise<{
   ok: boolean;
   activeRooms?: number;
   shareBaseUrl?: string | null;
+  apkDownloadUrl?: string | null;
   error?: string;
 }> {
   if (!serverOrigin) {
@@ -198,13 +404,18 @@ export async function testHostedServerHealth(serverOrigin: string): Promise<{
     }
 
     let shareBaseUrl: string | null = null;
+    let apkDownloadUrl: string | null = null;
     try {
       const cfgRes = await fetch(`${serverOrigin}/api/config`, {
         signal: controller.signal,
       });
       if (cfgRes.ok) {
-        const cfg = (await cfgRes.json()) as { shareBaseUrl?: string | null };
+        const cfg = (await cfgRes.json()) as {
+          shareBaseUrl?: string | null;
+          apkDownloadUrl?: string | null;
+        };
         shareBaseUrl = cfg.shareBaseUrl ?? null;
+        apkDownloadUrl = cfg.apkDownloadUrl ?? null;
       }
     } catch {
       // Optional config check
@@ -214,6 +425,7 @@ export async function testHostedServerHealth(serverOrigin: string): Promise<{
       ok: true,
       activeRooms: healthData.activeRooms ?? 0,
       shareBaseUrl,
+      apkDownloadUrl,
     };
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {

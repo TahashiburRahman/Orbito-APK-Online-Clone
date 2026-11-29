@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { Share } from '@capacitor/share';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -9,6 +11,7 @@ import {
   Globe,
   Link2,
   Loader2,
+  MessageCircle,
   Pencil,
   RotateCcw,
   Settings,
@@ -28,10 +31,15 @@ import { PWAInstallButton } from '../pwa/PWAInstallButton.tsx';
 import { useOnlineStatus } from '../pwa/useOnlineStatus.ts';
 import { getLevelInfo, type PlayerProfile } from '../utils/playerProfile.ts';
 import {
+  buildInviteLink,
+  buildWhatsAppInviteMessage,
+  buildWhatsAppShareHref,
   deriveSharedPreviewOrigin,
   formatHostLabel,
   isPrivateDevPreviewOrigin,
+  isValidRoomCode,
   normalizeServerUrl,
+  parseRoomCodeFromInput,
   testHostedServerHealth,
 } from '../utils/serverConfig.ts';
 
@@ -106,10 +114,33 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   }, [initialRoomCode]);
 
   // Auto-check and join when arriving from a shared ?room=CODE invite link
-  const { lookupRoom, joinRoom, room: onlineRoomSnapshot } = online;
+  const {
+    lookupRoom,
+    joinRoom,
+    room: onlineRoomSnapshot,
+    backendMode,
+    firebaseUser,
+    authLoading,
+  } = online;
   useEffect(() => {
     if (!initialRoomCode) return;
     if (onlineRoomSnapshot) return;
+    if (backendMode === 'firebase') {
+      if (authLoading) {
+        setInviteStatus({
+          state: 'checking',
+          message: `Preparing Room ${initialRoomCode}…`,
+        });
+        return;
+      }
+      if (!firebaseUser) {
+        setInviteStatus({
+          state: 'idle',
+          message: null,
+        });
+        return;
+      }
+    }
     if (autoJoinedCodeRef.current === initialRoomCode && inviteRetryTick === 0) return;
 
     let cancelled = false;
@@ -156,6 +187,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   }, [
     initialRoomCode,
     onlineRoomSnapshot,
+    backendMode,
+    firebaseUser,
+    authLoading,
     lookupRoom,
     joinRoom,
     profile.username,
@@ -166,12 +200,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     if (online.room) {
       setActiveSheet(null);
       setInviteStatus({ state: 'idle', message: null });
-      if (
-        typeof window !== 'undefined' &&
-        new URLSearchParams(window.location.search).has('room')
-      ) {
-        const cleanUrl = `${window.location.pathname}${window.location.hash}`;
-        window.history.replaceState({}, '', cleanUrl);
+      if (typeof window !== 'undefined') {
+        const hasRoomQuery = new URLSearchParams(window.location.search).has('room');
+        const hasJoinPath = /^\/join\/[A-Za-z0-9]+/i.test(window.location.pathname);
+        if (hasRoomQuery || hasJoinPath) {
+          window.history.replaceState({}, '', '/');
+        }
       }
     }
   }, [online.room]);
@@ -195,12 +229,30 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       !hasIncomingRematch
   );
 
-  const shareBase = online.shareBaseUrl || online.activeServerOrigin;
+  const rawShareBase = online.shareBaseUrl || online.activeServerOrigin;
+  const firebaseSharedFallback =
+    online.backendMode === 'firebase' && isPrivateDevPreviewOrigin(rawShareBase)
+      ? deriveSharedPreviewOrigin(rawShareBase)
+      : null;
+  const shareBase = firebaseSharedFallback || rawShareBase;
+  const canSharePublicInvite =
+    online.canSharePublicInvite || Boolean(firebaseSharedFallback);
   const shareUrl =
-    activeRoom && shareBase ? `${shareBase}/?room=${activeRoom.code}` : '';
+    activeRoom && shareBase && canSharePublicInvite
+      ? buildInviteLink(shareBase, activeRoom.code, online.backendMode)
+      : '';
+  const whatsAppMessage =
+    activeRoom && shareUrl
+      ? buildWhatsAppInviteMessage(activeRoom.code, shareUrl)
+      : '';
+  const whatsAppHref = whatsAppMessage
+    ? buildWhatsAppShareHref(whatsAppMessage)
+    : '';
   const isPreviewHost = isPrivateDevPreviewOrigin(shareBase);
   const sharedSuggestion = deriveSharedPreviewOrigin(online.activeServerOrigin);
-  const needsHostedUrl = !online.activeServerOrigin || isPreviewHost;
+  const needsHostedUrl =
+    online.backendMode === 'server' &&
+    (!online.activeServerOrigin || isPreviewHost);
 
   const handleConnectHostedServer = async (rawTarget: string) => {
     const normalized = normalizeServerUrl(rawTarget);
@@ -248,7 +300,13 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   };
 
   const handleCopyLink = async () => {
-    if (!shareUrl) return;
+    if (!activeRoom) return;
+    if (!shareUrl) {
+      onOfflineToast(
+        'Connect your public Hosted Server URL below before copying a friend invite link.'
+      );
+      return;
+    }
     onTapFeedback();
     try {
       await navigator.clipboard.writeText(shareUrl);
@@ -261,14 +319,35 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
   const handleNativeShare = async () => {
     onTapFeedback();
-    if (!activeRoom || !navigator.share) {
+    if (!activeRoom) return;
+    if (!shareUrl) {
+      onOfflineToast(
+        'Connect your public Hosted Server URL below before sending an invite link.'
+      );
+      return;
+    }
+    const shareText = buildWhatsAppInviteMessage(activeRoom.code, shareUrl);
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await Share.share({
+          title: 'Join my Orbito 3D Match',
+          text: shareText,
+          url: shareUrl,
+          dialogTitle: 'Invite a Friend to Orbito 3D',
+        });
+        return;
+      } catch (err) {
+        if (err instanceof Error && /cancel/i.test(err.message)) return;
+      }
+    }
+    if (!navigator.share) {
       void handleCopyLink();
       return;
     }
     try {
       await navigator.share({
         title: 'Join my Orbito 3D Match',
-        text: `Join room ${activeRoom.code} on Orbito 3D!`,
+        text: shareText,
         url: shareUrl,
       });
     } catch (err) {
@@ -594,42 +673,69 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleCopyLink()}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-xs font-semibold text-[#FAF3EA] transition active:scale-95"
-                  style={{
-                    background:
-                      'linear-gradient(135deg, var(--orbito-accent-dark) 0%, var(--orbito-accent) 60%, var(--orbito-highlight) 100%)',
-                  }}
-                >
-                  {copiedLink ? (
-                    <>
-                      <Check className="h-4 w-4" />
-                      <span>Link Copied!</span>
-                    </>
-                  ) : (
-                    <>
-                      <Link2 className="h-4 w-4" />
-                      <span>Copy Link</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleNativeShare()}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/5 px-3 py-2.5 text-xs font-semibold text-[#FAF3EA] transition active:scale-95"
-                >
-                  <Share2 className="h-4 w-4 text-[#DDA35D]" />
-                  <span>Share</span>
-                </button>
-              </div>
+              {shareUrl ? (
+                <>
+                  <a
+                    href={whatsAppHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={onTapFeedback}
+                    className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#25D366]/45 bg-[#1B4332]/85 px-3 py-2.5 text-xs font-bold text-[#E8FFF1] shadow-md transition active:scale-95 hover:bg-[#1F513B]"
+                  >
+                    <MessageCircle className="h-4 w-4 text-[#4ADE80]" />
+                    <span>Share on WhatsApp</span>
+                  </a>
 
-              {isPreviewHost && (
-                <div className="rounded-xl border border-[#DDA35D]/35 bg-[#DDA35D]/10 px-3 py-2 text-[11px] leading-snug text-[#EBD6C3]">
-                  <p>
-                    You are on a private preview link (<span className="font-mono text-[#FAF3EA]">ais-dev-</span>). Friends will be blocked unless both Web and APK connect to your public hosted server URL.
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyLink()}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl px-3 py-2.5 text-xs font-semibold text-[#FAF3EA] transition active:scale-95"
+                      style={{
+                        background:
+                          'linear-gradient(135deg, var(--orbito-accent-dark) 0%, var(--orbito-accent) 60%, var(--orbito-highlight) 100%)',
+                      }}
+                    >
+                      {copiedLink ? (
+                        <>
+                          <Check className="h-4 w-4" />
+                          <span>Link Copied!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Link2 className="h-4 w-4" />
+                          <span>Copy Invite Link</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleNativeShare()}
+                      className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/5 px-3 py-2.5 text-xs font-semibold text-[#FAF3EA] transition active:scale-95"
+                    >
+                      <Share2 className="h-4 w-4 text-[#DDA35D]" />
+                      <span>Share Invite</span>
+                    </button>
+                  </div>
+
+                  <div className="truncate rounded-xl border border-[#E8C8A0]/10 bg-[#140D0A]/65 px-3 py-1.5 font-mono text-[10px] text-[#DFCBBB]">
+                    {shareUrl}
+                  </div>
+                </>
+              ) : (
+                <div className="rounded-xl border border-[#DDA35D]/35 bg-[#DDA35D]/10 px-3 py-2.5 text-[11px] leading-snug text-[#EBD6C3]">
+                  <p className="font-semibold text-[#FAF3EA]">
+                    Public Server Required for Invite Links
+                  </p>
+                  <p className="mt-0.5">
+                    {isPreviewHost
+                      ? 'You are on a private preview link (ais-dev-). '
+                      : 'Local or private URLs cannot be opened by remote friends. '}
+                    Set your public hosted server URL in Settings to enable WhatsApp invite links, or share Room Code{' '}
+                    <span className="font-mono font-bold text-[#FAF3EA]">
+                      {activeRoom.code}
+                    </span>
+                    .
                   </p>
                   {sharedSuggestion && (
                     <button
@@ -647,10 +753,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               )}
 
-              {!isPreviewHost && online.activeServerOrigin && (
+              {canSharePublicInvite && (
                 <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
                   <span className="truncate font-mono">
-                    Server: {formatHostLabel(online.activeServerOrigin)}
+                    {online.backendMode === 'firebase'
+                      ? 'Firebase Mini Server'
+                      : `Server: ${formatHostLabel(online.activeServerOrigin)}`}
                   </span>
                   <span className="text-[#7FD199]">Ready</span>
                 </div>
@@ -833,6 +941,28 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               )}
 
+              {online.backendMode === 'firebase' && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DDA35D]/25 bg-[#160F0B]/85 px-3 py-2 text-[11px]">
+                  <span className="truncate text-[#DFCBBB]">
+                    {online.firebaseUser
+                      ? `Firebase Mini Server · ${online.firebaseUser.displayName || online.firebaseUser.email || 'Signed in'}`
+                      : 'Firebase Mini Server · Google Sign-In required'}
+                  </span>
+                  {!online.firebaseUser && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onTapFeedback();
+                        void online.signInWithGoogle();
+                      }}
+                      className="shrink-0 rounded-lg border border-[#DDA35D]/40 bg-[#DDA35D]/15 px-2.5 py-1 font-semibold text-[#FAF3EA] transition active:scale-95"
+                    >
+                      Sign In
+                    </button>
+                  )}
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={handleRandomOnlineClick}
@@ -862,7 +992,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         ? 'Opening live matchmaking channel…'
                         : online.isSearchingRandom
                           ? 'Currently looking for a random opponent…'
-                          : 'Play a random live opponent'}
+                          : online.backendMode === 'firebase' && !online.firebaseUser
+                            ? 'Sign in with Google & find a live opponent'
+                            : 'Play a random live opponent'}
                     </div>
                   </div>
                 </div>
@@ -1014,103 +1146,134 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               )}
 
-              {/* Unified Hosted Server Bar (highlighted when on private dev preview or unconfigured APK) */}
-              {(needsHostedUrl || showServerSetup) && (
-                <div className="space-y-2 rounded-2xl border border-[#DDA35D]/35 bg-[#160F0B]/90 p-3 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold text-[#FAF3EA]">
-                      {!online.activeServerOrigin
-                        ? 'Connect Hosted Server'
-                        : isPreviewHost
-                          ? 'Preview Server Warning'
-                          : 'Hosted Server URL'}
-                    </span>
-                    {!needsHostedUrl && (
-                      <button
-                        type="button"
-                        onClick={() => setShowServerSetup(false)}
-                        className="text-[11px] text-[#B8A394] hover:text-[#FAF3EA]"
-                      >
-                        Hide
-                      </button>
-                    )}
+              {/* Backend Status / Server Setup */}
+              {online.backendMode === 'firebase' ? (
+                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#DDA35D]/30 bg-[#160F0B]/85 px-3 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-[#FAF3EA]">
+                      Firebase Mini Server
+                    </p>
+                    <p className="truncate text-[11px] text-[#DFCBBB]">
+                      {online.firebaseUser
+                        ? `Signed in: ${online.firebaseUser.email || online.firebaseUser.displayName}`
+                        : initialRoomCode
+                          ? `Sign in with Google to auto-join Room ${initialRoomCode}`
+                          : 'Sign in with Google to host or join live rooms'}
+                    </p>
                   </div>
-                  <p className="text-[11px] leading-snug text-[#DFCBBB]">
-                    {!online.activeServerOrigin
-                      ? 'Enter your public server URL so this APK joins the same rooms as Web players.'
-                      : 'Friends cannot open private preview links (ais-dev-). Point Web & APK to one public hosted URL.'}
-                  </p>
-                  <div className="flex gap-1.5">
-                    <input
-                      type="url"
-                      value={serverDraft}
-                      onChange={(e) => setServerDraft(e.target.value)}
-                      placeholder="https://your-server.run.app"
-                      className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#120C09] px-2.5 py-2 font-mono text-[11px] text-[#FAF3EA] placeholder-[#B8A394]/60 outline-none focus:border-[#DDA35D]"
-                    />
+                  {!online.firebaseUser && (
                     <button
                       type="button"
-                      disabled={serverTesting || !serverDraft.trim()}
-                      onClick={() => void handleConnectHostedServer(serverDraft)}
-                      className="inline-flex items-center justify-center rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/10 px-3 py-2 text-xs font-semibold text-[#FAF3EA] transition active:scale-95 disabled:opacity-40"
+                      onClick={() => {
+                        onTapFeedback();
+                        void online.signInWithGoogle();
+                      }}
+                      className="shrink-0 rounded-xl bg-gradient-to-r from-[#B8442C] to-[#D45D3E] px-3 py-1.5 text-[11px] font-bold text-[#FAF3EA] transition active:scale-95"
                     >
-                      {serverTesting ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        'Connect'
-                      )}
+                      Sign In
                     </button>
-                  </div>
-                  {(sharedSuggestion || online.isCustomServer) && (
-                    <div className="flex flex-wrap items-center gap-3 text-[11px]">
-                      {sharedSuggestion && (
+                  )}
+                </div>
+              ) : (
+                <>
+                  {(needsHostedUrl || showServerSetup) && (
+                    <div className="space-y-2 rounded-2xl border border-[#DDA35D]/35 bg-[#160F0B]/90 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-[#FAF3EA]">
+                          {!online.activeServerOrigin
+                            ? 'Connect Hosted Server'
+                            : isPreviewHost
+                              ? 'Preview Server Warning'
+                              : 'Hosted Server URL'}
+                        </span>
+                        {!needsHostedUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setShowServerSetup(false)}
+                            className="text-[11px] text-[#B8A394] hover:text-[#FAF3EA]"
+                          >
+                            Hide
+                          </button>
+                        )}
+                      </div>
+                      <p className="text-[11px] leading-snug text-[#DFCBBB]">
+                        {!online.activeServerOrigin
+                          ? 'Enter your public server URL so this APK joins the same rooms as Web players.'
+                          : 'Friends cannot open private preview links (ais-dev-). Point Web & APK to one public hosted URL.'}
+                      </p>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="url"
+                          value={serverDraft}
+                          onChange={(e) => setServerDraft(e.target.value)}
+                          placeholder="https://your-server.run.app"
+                          className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#120C09] px-2.5 py-2 font-mono text-[11px] text-[#FAF3EA] placeholder-[#B8A394]/60 outline-none focus:border-[#DDA35D]"
+                        />
                         <button
                           type="button"
-                          disabled={serverTesting}
-                          onClick={() => {
-                            setServerDraft(sharedSuggestion);
-                            void handleConnectHostedServer(sharedSuggestion);
-                          }}
-                          className="font-semibold text-[#DDA35D] hover:underline"
+                          disabled={serverTesting || !serverDraft.trim()}
+                          onClick={() => void handleConnectHostedServer(serverDraft)}
+                          className="inline-flex items-center justify-center rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/10 px-3 py-2 text-xs font-semibold text-[#FAF3EA] transition active:scale-95 disabled:opacity-40"
                         >
-                          Use Shared App URL
+                          {serverTesting ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            'Connect'
+                          )}
                         </button>
+                      </div>
+                      {(sharedSuggestion || online.isCustomServer) && (
+                        <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                          {sharedSuggestion && (
+                            <button
+                              type="button"
+                              disabled={serverTesting}
+                              onClick={() => {
+                                setServerDraft(sharedSuggestion);
+                                void handleConnectHostedServer(sharedSuggestion);
+                              }}
+                              className="font-semibold text-[#DDA35D] hover:underline"
+                            >
+                              Use Shared App URL
+                            </button>
+                          )}
+                          {online.isCustomServer && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const res = online.setCustomServerUrl(null);
+                                setServerDraft(res.origin);
+                                setServerError(null);
+                                onOfflineToast('Reset to default server');
+                              }}
+                              className="text-[#B8A394] hover:text-[#FAF3EA]"
+                            >
+                              Reset to Default
+                            </button>
+                          )}
+                        </div>
                       )}
-                      {online.isCustomServer && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const res = online.setCustomServerUrl(null);
-                            setServerDraft(res.origin);
-                            setServerError(null);
-                            onOfflineToast('Reset to default server');
-                          }}
-                          className="text-[#B8A394] hover:text-[#FAF3EA]"
-                        >
-                          Reset to Default
-                        </button>
+                      {serverError && (
+                        <p className="text-[11px] text-[#FF9D9D]">{serverError}</p>
                       )}
                     </div>
                   )}
-                  {serverError && (
-                    <p className="text-[11px] text-[#FF9D9D]">{serverError}</p>
-                  )}
-                </div>
-              )}
 
-              {!needsHostedUrl && !showServerSetup && (
-                <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
-                  <span className="truncate font-mono">
-                    Host: {formatHostLabel(online.activeServerOrigin)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowServerSetup(true)}
-                    className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
-                  >
-                    Change
-                  </button>
-                </div>
+                  {!needsHostedUrl && !showServerSetup && (
+                    <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
+                      <span className="truncate font-mono">
+                        Host: {formatHostLabel(online.activeServerOrigin)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowServerSetup(true)}
+                        className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
+                      >
+                        Change
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
 
               <button
@@ -1147,21 +1310,28 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               <div className="flex gap-2">
                 <input
                   type="text"
-                  maxLength={6}
                   value={joinCode}
-                  onChange={(e) =>
-                    setJoinCode(
-                      e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '')
-                    )
-                  }
-                  placeholder="6-CHAR CODE"
+                  onChange={(e) => {
+                    const extracted = parseRoomCodeFromInput(e.target.value);
+                    if (extracted) {
+                      setJoinCode(extracted);
+                    } else {
+                      setJoinCode(
+                        e.target.value
+                          .toUpperCase()
+                          .replace(/[^A-Z0-9]/g, '')
+                          .slice(0, 6)
+                      );
+                    }
+                  }}
+                  placeholder="CODE OR LINK"
                   className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#160F0B] px-3 py-2.5 font-mono text-sm font-semibold tracking-widest text-[#FAF3EA] uppercase placeholder-[#B8A394] outline-none focus:border-[#DDA35D]"
                 />
                 <button
                   type="button"
                   disabled={
                     !isOnline ||
-                    joinCode.trim().length !== 6 ||
+                    !isValidRoomCode(joinCode) ||
                     online.connectionState === 'connecting'
                   }
                   onClick={() => {

@@ -1,0 +1,406 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidRoomCode(code) {
+      return code is string && code.size() == 6 && code.matches('^[A-Z2-9]{6}$');
+    }
+
+    function isValidNickname(name) {
+      return name is string && name.size() >= 1 && name.size() <= 18;
+    }
+
+    function isValidPlayerSeat(seat) {
+      return seat is map &&
+        seat.keys().hasAll(['uid', 'nickname', 'connected', 'rematchReady']) &&
+        seat.keys().hasOnly(['uid', 'nickname', 'connected', 'rematchReady']) &&
+        isValidId(seat.uid) &&
+        isValidNickname(seat.nickname) &&
+        seat.connected is bool &&
+        seat.rematchReady is bool;
+    }
+
+    function isValidLastAction(act) {
+      return act == null || (
+        act is map && (
+          (
+            act.keys().hasAll(['type', 'cell', 'player', 'seq']) &&
+            act.keys().hasOnly(['type', 'cell', 'player', 'seq']) &&
+            act.type == 'place' &&
+            act.cell is int && act.cell >= 0 && act.cell <= 15 &&
+            act.player in ['white', 'black'] &&
+            act.seq is int && act.seq >= 1 && act.seq <= 500
+          ) || (
+            act.keys().hasAll(['type', 'from', 'to', 'pieceColor', 'by', 'seq']) &&
+            act.keys().hasOnly(['type', 'from', 'to', 'pieceColor', 'by', 'seq']) &&
+            act.type == 'move' &&
+            act.from is int && act.from >= 0 && act.from <= 15 &&
+            act.to is int && act.to >= 0 && act.to <= 15 &&
+            act.pieceColor in ['white', 'black'] &&
+            act.by in ['white', 'black'] &&
+            act.seq is int && act.seq >= 1 && act.seq <= 500
+          ) || (
+            act.keys().hasAll(['type', 'by', 'seq', 'rotatedFrom']) &&
+            act.keys().hasOnly(['type', 'by', 'seq', 'rotatedFrom']) &&
+            act.type == 'orbit' &&
+            act.by in ['white', 'black'] &&
+            act.seq is int && act.seq >= 1 && act.seq <= 500 &&
+            act.rotatedFrom is list &&
+            act.rotatedFrom.size() == 16 &&
+            act.rotatedFrom.hasOnly(['empty', 'white', 'black'])
+          )
+        )
+      );
+    }
+
+    function isValidGame(game) {
+      return game is map &&
+        game.keys().hasAll([
+          'board',
+          'currentPlayer',
+          'turnStep',
+          'turnCount',
+          'supplies',
+          'fullBoardOrbitsRemaining',
+          'winner',
+          'lastAction',
+          'actionSeq'
+        ]) &&
+        game.keys().hasOnly([
+          'board',
+          'currentPlayer',
+          'turnStep',
+          'turnCount',
+          'supplies',
+          'fullBoardOrbitsRemaining',
+          'winner',
+          'lastAction',
+          'actionSeq'
+        ]) &&
+        game.board is list &&
+        game.board.size() == 16 &&
+        game.board.hasOnly(['empty', 'white', 'black']) &&
+        game.currentPlayer in ['white', 'black'] &&
+        game.turnStep in ['action', 'orbit'] &&
+        game.turnCount is int && game.turnCount >= 1 && game.turnCount <= 200 &&
+        game.supplies is map &&
+        game.supplies.keys().hasAll(['white', 'black']) &&
+        game.supplies.keys().hasOnly(['white', 'black']) &&
+        game.supplies.white is int && game.supplies.white >= 0 && game.supplies.white <= 8 &&
+        game.supplies.black is int && game.supplies.black >= 0 && game.supplies.black <= 8 &&
+        (game.fullBoardOrbitsRemaining == null || (game.fullBoardOrbitsRemaining is int && game.fullBoardOrbitsRemaining >= 0 && game.fullBoardOrbitsRemaining <= 10)) &&
+        (game.winner == null || game.winner in ['white', 'black', 'draw']) &&
+        isValidLastAction(game.lastAction) &&
+        game.actionSeq is int && game.actionSeq >= 0 && game.actionSeq <= 500;
+    }
+
+    function isFreshInitialGame(game) {
+      return game.currentPlayer == 'white' &&
+        game.turnStep == 'action' &&
+        game.turnCount == 1 &&
+        game.supplies.white == 8 &&
+        game.supplies.black == 8 &&
+        game.fullBoardOrbitsRemaining == null &&
+        game.winner == null &&
+        game.lastAction == null &&
+        game.actionSeq == 0 &&
+        game.board.hasOnly(['empty']);
+    }
+
+    function isValidRoom(data, roomCode) {
+      return data is map &&
+        data.keys().hasAll([
+          'code',
+          'status',
+          'hostUid',
+          'guestUid',
+          'white',
+          'black',
+          'game',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'code',
+          'status',
+          'hostUid',
+          'guestUid',
+          'white',
+          'black',
+          'game',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidRoomCode(data.code) &&
+        data.code == roomCode &&
+        data.status in ['waiting', 'playing', 'finished'] &&
+        isValidId(data.hostUid) &&
+        (data.guestUid == null || isValidId(data.guestUid)) &&
+        isValidPlayerSeat(data.white) &&
+        (data.black == null || isValidPlayerSeat(data.black)) &&
+        isValidGame(data.game) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMatchmaking(data, userId) {
+      return data is map &&
+        data.keys().hasAll([
+          'uid',
+          'nickname',
+          'status',
+          'roomCode',
+          'opponentUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid',
+          'nickname',
+          'status',
+          'roomCode',
+          'opponentUid',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        isValidNickname(data.nickname) &&
+        data.status in ['waiting', 'matched'] &&
+        (data.roomCode == null || isValidRoomCode(data.roomCode)) &&
+        (data.opponentUid == null || isValidId(data.opponentUid)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /rooms/{roomCode} {
+      allow get: if isSignedIn() && isVerified() && isValidRoomCode(roomCode) && (
+        resource == null ||
+        existing().hostUid == request.auth.uid ||
+        existing().guestUid == request.auth.uid ||
+        existing().status == 'waiting'
+      );
+
+      allow list: if false;
+
+      allow create: if isSignedIn() && isVerified() && isValidRoomCode(roomCode) &&
+        isValidRoom(incoming(), roomCode) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isFreshInitialGame(incoming().game) && (
+          // Action 1: Host creates a private waiting room
+          (
+            incoming().status == 'waiting' &&
+            incoming().hostUid == request.auth.uid &&
+            incoming().white.uid == request.auth.uid &&
+            incoming().white.connected == true &&
+            incoming().white.rematchReady == false &&
+            incoming().guestUid == null &&
+            incoming().black == null
+          ) ||
+          // Action 2: Matchmaker atomically pairs a waiting ticket into a new playing room
+          (
+            incoming().status == 'playing' &&
+            incoming().guestUid == request.auth.uid &&
+            incoming().hostUid != request.auth.uid &&
+            incoming().white.uid == incoming().hostUid &&
+            incoming().black != null &&
+            incoming().black.uid == request.auth.uid &&
+            incoming().black.connected == true &&
+            incoming().black.rematchReady == false &&
+            incoming().white.rematchReady == false &&
+            get(/databases/$(database)/documents/matchmaking/$(incoming().hostUid)).data.status == 'waiting' &&
+            getAfter(/databases/$(database)/documents/matchmaking/$(incoming().hostUid)).data.status == 'matched' &&
+            getAfter(/databases/$(database)/documents/matchmaking/$(incoming().hostUid)).data.roomCode == roomCode
+          )
+        );
+
+      allow update: if isSignedIn() && isVerified() && isValidRoomCode(roomCode) &&
+        isValidRoom(incoming(), roomCode) &&
+        incoming().code == existing().code &&
+        incoming().hostUid == existing().hostUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Join waiting room as Player 2 (black)
+          (
+            existing().status == 'waiting' &&
+            existing().guestUid == null &&
+            existing().black == null &&
+            request.auth.uid != existing().hostUid &&
+            incoming().status == 'playing' &&
+            incoming().guestUid == request.auth.uid &&
+            incoming().black != null &&
+            incoming().black.uid == request.auth.uid &&
+            incoming().black.connected == true &&
+            incoming().black.rematchReady == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'guestUid', 'black', 'updatedAt'])
+          ) ||
+          // Action 2: Active turn player performs a board action or orbit
+          (
+            existing().status == 'playing' &&
+            existing().game.winner == null &&
+            existing().black != null &&
+            (
+              (existing().game.currentPlayer == 'white' && request.auth.uid == existing().white.uid) ||
+              (existing().game.currentPlayer == 'black' && request.auth.uid == existing().black.uid)
+            ) &&
+            incoming().game.actionSeq == existing().game.actionSeq + 1 &&
+            (
+              (incoming().game.winner != null && incoming().status == 'finished') ||
+              (incoming().game.winner == null && incoming().status == 'playing')
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['game', 'status', 'updatedAt'])
+          ) ||
+          // Action 3: Participant updates own connected presence (disconnect / reconnect)
+          (
+            existing().status in ['playing', 'finished'] &&
+            (
+              (
+                request.auth.uid == existing().white.uid &&
+                incoming().white.uid == existing().white.uid &&
+                incoming().white.rematchReady == existing().white.rematchReady &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['white', 'updatedAt'])
+              ) ||
+              (
+                existing().black != null &&
+                request.auth.uid == existing().black.uid &&
+                incoming().black != null &&
+                incoming().black.uid == existing().black.uid &&
+                incoming().black.rematchReady == existing().black.rematchReady &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['black', 'updatedAt'])
+              )
+            )
+          ) ||
+          // Action 4: First player signals rematch ready on a finished match
+          (
+            existing().status == 'finished' &&
+            existing().black != null &&
+            (
+              (
+                request.auth.uid == existing().white.uid &&
+                existing().white.rematchReady == false &&
+                existing().black.rematchReady == false &&
+                incoming().white.uid == existing().white.uid &&
+                incoming().white.nickname == existing().white.nickname &&
+                incoming().white.rematchReady == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['white', 'updatedAt'])
+              ) ||
+              (
+                request.auth.uid == existing().black.uid &&
+                existing().black.rematchReady == false &&
+                existing().white.rematchReady == false &&
+                incoming().black != null &&
+                incoming().black.uid == existing().black.uid &&
+                incoming().black.nickname == existing().black.nickname &&
+                incoming().black.rematchReady == true &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['black', 'updatedAt'])
+              )
+            )
+          ) ||
+          // Action 5: Second player accepts rematch and atomically swaps white/black seats
+          (
+            existing().status == 'finished' &&
+            existing().black != null &&
+            (
+              (request.auth.uid == existing().white.uid && existing().black.rematchReady == true) ||
+              (request.auth.uid == existing().black.uid && existing().white.rematchReady == true)
+            ) &&
+            incoming().status == 'playing' &&
+            incoming().black != null &&
+            incoming().white.uid == existing().black.uid &&
+            incoming().white.nickname == existing().black.nickname &&
+            incoming().white.rematchReady == false &&
+            incoming().black.uid == existing().white.uid &&
+            incoming().black.nickname == existing().white.nickname &&
+            incoming().black.rematchReady == false &&
+            isFreshInitialGame(incoming().game) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'white', 'black', 'game', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isSignedIn() && isVerified() && isValidRoomCode(roomCode) &&
+        existing().hostUid == request.auth.uid &&
+        existing().status == 'waiting';
+    }
+
+    match /matchmaking/{userId} {
+      allow get: if isSignedIn() && isVerified() && isValidId(userId) && userId == request.auth.uid;
+
+      allow list: if isSignedIn() && isVerified() && resource.data.status == 'waiting';
+
+      allow create: if isSignedIn() && isVerified() && isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidMatchmaking(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          (incoming().status == 'waiting' && incoming().roomCode == null && incoming().opponentUid == null) ||
+          (
+            incoming().status == 'matched' &&
+            isValidRoomCode(incoming().roomCode) &&
+            isValidId(incoming().opponentUid) &&
+            incoming().opponentUid != request.auth.uid &&
+            getAfter(/databases/$(database)/documents/rooms/$(incoming().roomCode)).data.guestUid == request.auth.uid
+          )
+        );
+
+      allow update: if isSignedIn() && isVerified() && isValidId(userId) &&
+        isValidMatchmaking(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Ticket owner updates own status (reset to waiting or record own match)
+          (
+            userId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'status', 'roomCode', 'opponentUid', 'updatedAt']) && (
+              (incoming().status == 'waiting' && incoming().roomCode == null && incoming().opponentUid == null) ||
+              (
+                incoming().status == 'matched' &&
+                isValidRoomCode(incoming().roomCode) &&
+                isValidId(incoming().opponentUid) &&
+                incoming().opponentUid != request.auth.uid &&
+                getAfter(/databases/$(database)/documents/rooms/$(incoming().roomCode)).data.guestUid == request.auth.uid
+              )
+            )
+          ) ||
+          // Action 2: Opponent pairs a waiting ticket and creates room atomically
+          (
+            userId != request.auth.uid &&
+            existing().status == 'waiting' &&
+            incoming().status == 'matched' &&
+            incoming().nickname == existing().nickname &&
+            isValidRoomCode(incoming().roomCode) &&
+            incoming().opponentUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'roomCode', 'opponentUid', 'updatedAt']) &&
+            getAfter(/databases/$(database)/documents/rooms/$(incoming().roomCode)).data.hostUid == userId &&
+            getAfter(/databases/$(database)/documents/rooms/$(incoming().roomCode)).data.guestUid == request.auth.uid
+          )
+        );
+
+      allow delete: if isSignedIn() && isVerified() && isValidId(userId) && userId == request.auth.uid;
+    }
+  }
+}

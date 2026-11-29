@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Download, Share, X } from 'lucide-react';
+import { isNativeApkShell } from '../utils/runtimeEnv.ts';
 import { usePWAInstall } from './usePWAInstall.ts';
 
 export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({
@@ -8,7 +9,7 @@ export const PWAInstallButton: React.FC<{ compact?: boolean }> = ({
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
-  if (isInstalled) {
+  if (isInstalled || isNativeApkShell()) {
     return null;
   }
 

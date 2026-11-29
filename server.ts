@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
+import fs from 'fs';
 import http from 'http';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -28,6 +30,7 @@ const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_REGEX = /^[A-Z2-9]{6}$/;
 const ROOM_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 const DISCONNECTED_ROOM_TTL_MS = 15 * 60 * 1000;
+const WS_HEARTBEAT_INTERVAL_MS = 30_000;
 
 interface ServerPlayerSeat {
   nickname: string;
@@ -48,6 +51,23 @@ interface ServerRoom {
   lastActivityAt: number;
 }
 
+interface PersistedPlayerSeat {
+  nickname: string;
+  sessionToken: string;
+  rematchReady: boolean;
+}
+
+interface PersistedRoom {
+  code: string;
+  players: {
+    white: PersistedPlayerSeat | null;
+    black: PersistedPlayerSeat | null;
+  };
+  game: OrbitoState;
+  createdAt: number;
+  lastActivityAt: number;
+}
+
 interface SocketContext {
   roomCode: string | null;
   seat: PlayerColor | null;
@@ -60,7 +80,195 @@ interface QueueEntry {
 
 const rooms = new Map<string, ServerRoom>();
 const socketContexts = new WeakMap<WebSocket, SocketContext>();
+const socketAlive = new WeakMap<WebSocket, boolean>();
 const matchmakingQueue: QueueEntry[] = [];
+
+function resolveRoomStorePath(): string | null {
+  if (process.env.DISABLE_ROOM_PERSISTENCE === 'true') return null;
+  const explicit = process.env.ROOM_STORE_PATH?.trim();
+  if (explicit) return path.resolve(explicit);
+  const dataDir = process.env.DATA_DIR?.trim();
+  if (dataDir) return path.join(path.resolve(dataDir), 'orbito3d-rooms.json');
+  return path.join(os.tmpdir(), 'orbito3d-rooms.json');
+}
+
+const ROOM_STORE_PATH = resolveRoomStorePath();
+let persistTimer: NodeJS.Timeout | null = null;
+
+function persistRoomsSync(): void {
+  if (!ROOM_STORE_PATH) return;
+  try {
+    const dir = path.dirname(ROOM_STORE_PATH);
+    fs.mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    const serialized: PersistedRoom[] = [];
+    for (const room of rooms.values()) {
+      if (now - room.lastActivityAt > ROOM_IDLE_TTL_MS) continue;
+      serialized.push({
+        code: room.code,
+        players: {
+          white: room.players.white
+            ? {
+                nickname: room.players.white.nickname,
+                sessionToken: room.players.white.sessionToken,
+                rematchReady: room.players.white.rematchReady,
+              }
+            : null,
+          black: room.players.black
+            ? {
+                nickname: room.players.black.nickname,
+                sessionToken: room.players.black.sessionToken,
+                rematchReady: room.players.black.rematchReady,
+              }
+            : null,
+        },
+        game: room.game,
+        createdAt: room.createdAt,
+        lastActivityAt: room.lastActivityAt,
+      });
+    }
+    const tmpPath = `${ROOM_STORE_PATH}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify({ rooms: serialized }), 'utf8');
+    fs.renameSync(tmpPath, ROOM_STORE_PATH);
+  } catch (err) {
+    console.warn('Could not persist room snapshot:', err);
+  }
+}
+
+function scheduleRoomPersist(): void {
+  if (!ROOM_STORE_PATH || persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    persistRoomsSync();
+  }, 400);
+}
+
+function loadPersistedRooms(): void {
+  if (!ROOM_STORE_PATH || !fs.existsSync(ROOM_STORE_PATH)) return;
+  try {
+    const raw = fs.readFileSync(ROOM_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as { rooms?: PersistedRoom[] };
+    if (!Array.isArray(parsed.rooms)) return;
+    const now = Date.now();
+    let restoredCount = 0;
+    for (const item of parsed.rooms) {
+      if (
+        !item ||
+        typeof item.code !== 'string' ||
+        !ROOM_CODE_REGEX.test(item.code) ||
+        !item.game ||
+        !Array.isArray(item.game.board)
+      ) {
+        continue;
+      }
+      if (now - (item.lastActivityAt ?? 0) > ROOM_IDLE_TTL_MS) continue;
+      rooms.set(item.code, {
+        code: item.code,
+        players: {
+          white: item.players?.white
+            ? {
+                nickname: item.players.white.nickname,
+                sessionToken: item.players.white.sessionToken,
+                socket: null,
+                connected: false,
+                rematchReady: Boolean(item.players.white.rematchReady),
+              }
+            : null,
+          black: item.players?.black
+            ? {
+                nickname: item.players.black.nickname,
+                sessionToken: item.players.black.sessionToken,
+                socket: null,
+                connected: false,
+                rematchReady: Boolean(item.players.black.rematchReady),
+              }
+            : null,
+        },
+        game: item.game,
+        createdAt: item.createdAt ?? now,
+        lastActivityAt: now,
+      });
+      restoredCount++;
+    }
+    if (restoredCount > 0) {
+      console.log(`Restored ${restoredCount} active Orbito room(s) from snapshot.`);
+    }
+  } catch (err) {
+    console.warn('Could not restore persisted rooms:', err);
+  }
+}
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function isPlaceholderUrl(raw: string | undefined): boolean {
+  if (!raw) return true;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'MY_APP_URL') return true;
+  return (
+    trimmed.includes('your-orbito-server.example.com') ||
+    trimmed.includes('your-server.run.app')
+  );
+}
+
+function resolvePublicShareBaseUrl(req?: express.Request): string {
+  const candidates = [process.env.PUBLIC_SERVER_URL, process.env.APP_URL];
+  for (const raw of candidates) {
+    if (raw && !isPlaceholderUrl(raw) && /^https?:\/\//i.test(raw.trim())) {
+      return raw.trim().replace(/\/+$/, '');
+    }
+  }
+  if (req) {
+    const xfProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
+    const proto = xfProto || req.protocol || 'https';
+    const host = req.get('x-forwarded-host')?.split(',')[0]?.trim() || req.get('host');
+    if (host) {
+      return `${proto}://${host}`.replace(/\/+$/, '');
+    }
+  }
+  return '';
+}
+
+function resolveApkDownloadUrl(): string | null {
+  const direct = process.env.APK_DOWNLOAD_URL?.trim();
+  if (direct && !isPlaceholderUrl(direct) && /^https?:\/\//i.test(direct)) {
+    return direct;
+  }
+  const ghRepo = process.env.GITHUB_REPO?.trim();
+  if (ghRepo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(ghRepo)) {
+    return `https://github.com/${ghRepo}/releases/latest/download/Orbito-3D.apk`;
+  }
+  return null;
+}
+
+function isOriginAllowed(originHeader: string | undefined): boolean {
+  const rawAllowlist = process.env.ALLOWED_ORIGINS?.trim();
+  if (!rawAllowlist || !originHeader) return true;
+
+  // Always allow Capacitor native WebView origins & localhost dev
+  if (
+    originHeader === 'https://localhost' ||
+    originHeader === 'http://localhost' ||
+    originHeader === 'capacitor://localhost' ||
+    originHeader.startsWith('http://localhost:') ||
+    originHeader.startsWith('http://127.0.0.1:')
+  ) {
+    return true;
+  }
+
+  const allowed = rawAllowlist
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+  const normalized = originHeader.trim().replace(/\/+$/, '');
+  return allowed.includes(normalized);
+}
 
 function removeFromMatchmakingQueue(ws: WebSocket): void {
   for (let i = matchmakingQueue.length - 1; i >= 0; i--) {
@@ -174,16 +382,19 @@ function detachSocketFromCurrentRoom(ws: WebSocket, permanentLeave: boolean): vo
     room.lastActivityAt = Date.now();
     if (!room.players.white && !room.players.black) {
       rooms.delete(room.code);
+      scheduleRoomPersist();
       return;
     }
     broadcastNotice(room, `${leftName} left the room.`, ws);
     broadcastRoom(room, ws);
+    scheduleRoomPersist();
   } else {
     seatObj.socket = null;
     seatObj.connected = false;
     room.lastActivityAt = Date.now();
     broadcastNotice(room, `${seatObj.nickname} disconnected. Waiting for reconnect...`, ws);
     broadcastRoom(room, ws);
+    scheduleRoomPersist();
   }
 }
 
@@ -201,6 +412,12 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     return;
   }
 
+  if (msg.type === 'ping') {
+    socketAlive.set(ws, true);
+    sendToSocket(ws, { type: 'pong' });
+    return;
+  }
+
   if (msg.type === 'matchmaking:cancel') {
     removeFromMatchmakingQueue(ws);
     sendToSocket(ws, { type: 'matchmaking:cancelled' });
@@ -212,7 +429,6 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     detachSocketFromCurrentRoom(ws, true);
     const nickname = sanitizeNickname(msg.nickname, 'Player');
 
-    // Find first open live opponent waiting in queue
     let opponent: QueueEntry | undefined;
     while (matchmakingQueue.length > 0) {
       const candidate = matchmakingQueue.shift()!;
@@ -228,7 +444,6 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       return;
     }
 
-    // Create live 2-player room and join both players immediately
     const code = generateRoomCode();
     const whiteToken = generateSessionToken();
     const blackToken = generateSessionToken();
@@ -256,6 +471,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       lastActivityAt: now,
     };
     rooms.set(code, room);
+    scheduleRoomPersist();
 
     socketContexts.set(opponent.ws, { roomCode: code, seat: 'white' });
     socketContexts.set(ws, { roomCode: code, seat: 'black' });
@@ -303,6 +519,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       lastActivityAt: now,
     };
     rooms.set(code, room);
+    scheduleRoomPersist();
     socketContexts.set(ws, { roomCode: code, seat: 'white' });
     sendToSocket(ws, {
       type: 'room:joined',
@@ -328,21 +545,29 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     if (!room) {
       sendToSocket(ws, {
         type: 'room:error',
-        message: `Room ${cleanCode} not found or expired.`,
+        message: `Room ${cleanCode} was not found, expired, or closed after a server restart.`,
       });
       return;
     }
 
-    // Check reconnect token first
     const token = typeof msg.sessionToken === 'string' ? msg.sessionToken : '';
     if (token) {
       for (const seatKey of ['white', 'black'] as const) {
         const existing = room.players[seatKey];
         if (existing && existing.sessionToken === token) {
           detachSocketFromCurrentRoom(ws, true);
+          if (existing.socket && existing.socket !== ws) {
+            socketContexts.set(existing.socket, { roomCode: null, seat: null });
+            try {
+              existing.socket.close(1000, 'Reconnected from another connection');
+            } catch {
+              // ignore close failure
+            }
+          }
           existing.socket = ws;
           existing.connected = true;
           room.lastActivityAt = Date.now();
+          scheduleRoomPersist();
           socketContexts.set(ws, { roomCode: cleanCode, seat: seatKey });
           sendToSocket(ws, {
             type: 'room:joined',
@@ -358,7 +583,6 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       }
     }
 
-    // Assign open seat (prefer black if white is occupied, or white if host left)
     let openSeat: PlayerColor | null = null;
     if (!room.players.black) openSeat = 'black';
     else if (!room.players.white) openSeat = 'white';
@@ -385,6 +609,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       rematchReady: false,
     };
     room.lastActivityAt = Date.now();
+    scheduleRoomPersist();
     socketContexts.set(ws, { roomCode: cleanCode, seat: openSeat });
 
     sendToSocket(ws, {
@@ -413,7 +638,10 @@ function handleMessage(ws: WebSocket, rawText: string): void {
 
   const room = rooms.get(ctx.roomCode);
   if (!room) {
-    sendToSocket(ws, { type: 'room:error', message: 'Room no longer exists.' });
+    sendToSocket(ws, {
+      type: 'room:error',
+      message: 'Room no longer exists or expired.',
+    });
     return;
   }
 
@@ -435,9 +663,13 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     }
 
     let nextGame: OrbitoState | null = null;
-    if (msg.action.type === 'place') {
+    if (msg.action.type === 'place' && Number.isInteger(msg.action.cell)) {
       nextGame = applyPlaceMarble(room.game, msg.action.cell);
-    } else if (msg.action.type === 'move') {
+    } else if (
+      msg.action.type === 'move' &&
+      Number.isInteger(msg.action.from) &&
+      Number.isInteger(msg.action.to)
+    ) {
       nextGame = applyMoveOpponentMarble(room.game, msg.action.from, msg.action.to);
     }
 
@@ -448,6 +680,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
 
     room.game = nextGame;
     room.lastActivityAt = Date.now();
+    scheduleRoomPersist();
     broadcastRoom(room);
     return;
   }
@@ -470,6 +703,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
 
     room.game = nextGame;
     room.lastActivityAt = Date.now();
+    scheduleRoomPersist();
     broadcastRoom(room);
     return;
   }
@@ -492,9 +726,9 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     const alreadyReady = seatObj.rematchReady;
     seatObj.rematchReady = true;
     room.lastActivityAt = Date.now();
+    scheduleRoomPersist();
 
     if (room.players.white?.rematchReady && room.players.black?.rematchReady) {
-      // Swap seats so players alternate White/Black fairly on rematch
       const prevWhite = room.players.white;
       const prevBlack = room.players.black;
       prevWhite.rematchReady = false;
@@ -539,24 +773,373 @@ function handleMessage(ws: WebSocket, rawText: string): void {
   }
 }
 
+function renderJoinFallbackHtml(options: {
+  code: string;
+  validCode: boolean;
+  roomExists: boolean;
+  roomFull: boolean;
+  hostNickname: string | null;
+  publicBaseUrl: string;
+  apkDownloadUrl: string | null;
+  androidPackage: string;
+}): string {
+  const {
+    code,
+    validCode,
+    roomExists,
+    roomFull,
+    hostNickname,
+    publicBaseUrl,
+    apkDownloadUrl,
+    androidPackage,
+  } = options;
+
+  const safeCode = escapeHtml(code || '------');
+  const cleanOrigin = publicBaseUrl.replace(/\/+$/, '');
+  const webJoinUrl = cleanOrigin
+    ? `${cleanOrigin}/?room=${encodeURIComponent(code)}`
+    : `/?room=${encodeURIComponent(code)}`;
+  const customSchemeUrl = `orbito://join/${encodeURIComponent(code)}`;
+
+  let androidIntentUrl = customSchemeUrl;
+  if (cleanOrigin) {
+    try {
+      const parsed = new URL(cleanOrigin);
+      const scheme = parsed.protocol.replace(':', '');
+      androidIntentUrl = `intent://${parsed.host}/join/${encodeURIComponent(code)}#Intent;scheme=${scheme};package=${encodeURIComponent(androidPackage)};S.browser_fallback_url=${encodeURIComponent(apkDownloadUrl || webJoinUrl)};end`;
+    } catch {
+      androidIntentUrl = customSchemeUrl;
+    }
+  }
+
+  let badgeLabel = 'Room Ready';
+  let statusMessage = 'Tap below to jump straight into this Orbito 3D room.';
+  let badgeTone = '#7FD199';
+
+  if (!validCode) {
+    badgeLabel = 'Invalid Room Code';
+    statusMessage =
+      'This room code does not look valid. Ask your friend for the 6-character code or link.';
+    badgeTone = '#FF8A8A';
+  } else if (!roomExists) {
+    badgeLabel = 'Room Not Active';
+    statusMessage = `Room ${safeCode} is not currently open or has expired. Ask your friend to send a fresh invite.`;
+    badgeTone = '#FF8A8A';
+  } else if (roomFull) {
+    badgeLabel = 'Room Full (2/2)';
+    statusMessage = `Room ${safeCode} already has two players inside.`;
+    badgeTone = '#DDA35D';
+  } else if (hostNickname) {
+    badgeLabel = 'Waiting for Opponent';
+    statusMessage = `${escapeHtml(hostNickname)} is waiting for you to join the match!`;
+  }
+
+  const safeApkHref = apkDownloadUrl ? escapeHtml(apkDownloadUrl) : '';
+  const inlineData = JSON.stringify({
+    code,
+    customSchemeUrl,
+    androidIntentUrl,
+    webJoinUrl,
+  }).replace(/</g, '\\u003c');
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Join Orbito 3D Room ${safeCode}</title>
+  <meta name="description" content="Join Orbito 3D private room ${safeCode}. Play in the Orbito 3D Android app or web browser." />
+  <meta property="og:title" content="Let's play Orbito 3D! Room ${safeCode}" />
+  <meta property="og:description" content="Tap to join my private Orbito 3D match (${safeCode})." />
+  <meta name="theme-color" content="#1A120E" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #352117 0%, #1A120E 65%, #120B08 100%);
+      color: #FAF3EA;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 440px;
+      background: linear-gradient(180deg, rgba(44, 29, 22, 0.96) 0%, rgba(26, 17, 13, 0.98) 100%);
+      border: 1px solid rgba(232, 200, 160, 0.22);
+      border-radius: 26px;
+      padding: 24px 20px;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: 0.14em;
+      font-weight: 800;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      font-size: 12px;
+      color: #DFCBBB;
+    }
+    .room-box {
+      background: rgba(16, 10, 7, 0.78);
+      border: 1px solid rgba(232, 200, 160, 0.16);
+      border-radius: 18px;
+      padding: 14px 16px;
+      margin-bottom: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .code-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.16em;
+      color: #B8A394;
+    }
+    .code-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 28px;
+      font-weight: 800;
+      letter-spacing: 0.22em;
+      color: #FAF3EA;
+      margin-top: 2px;
+    }
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.06);
+      color: ${badgeTone};
+      margin-bottom: 8px;
+    }
+    .status-text {
+      margin: 0 0 18px;
+      font-size: 13px;
+      line-height: 1.5;
+      color: #EAD9CA;
+    }
+    .btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      width: 100%;
+      border: none;
+      border-radius: 15px;
+      padding: 13px 16px;
+      font-size: 14px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+      color: #FAF3EA;
+      transition: transform 0.12s ease, opacity 0.15s ease;
+    }
+    .btn:active { transform: scale(0.98); }
+    .btn-primary {
+      background: linear-gradient(135deg, #70211A 0%, #C84E32 58%, #D66A50 100%);
+      box-shadow: 0 10px 24px rgba(184, 68, 44, 0.38);
+      margin-bottom: 10px;
+    }
+    .btn-apk {
+      background: rgba(221, 163, 93, 0.16);
+      border: 1px solid rgba(221, 163, 93, 0.45);
+      color: #F5DEC0;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .btn-secondary {
+      background: rgba(250, 243, 234, 0.08);
+      border: 1px solid rgba(232, 200, 160, 0.2);
+      color: #FAF3EA;
+      font-size: 12px;
+      padding: 11px 10px;
+    }
+    .steps {
+      background: rgba(16, 10, 7, 0.55);
+      border: 1px solid rgba(232, 200, 160, 0.12);
+      border-radius: 16px;
+      padding: 13px 15px;
+      font-size: 12px;
+      color: #DFCBBB;
+      line-height: 1.5;
+    }
+    .steps strong { color: #FAF3EA; }
+    .steps ol {
+      margin: 6px 0 0;
+      padding-left: 18px;
+    }
+    .steps li + li { margin-top: 4px; }
+    .hint {
+      margin-top: 10px;
+      font-size: 11px;
+      color: #B8A394;
+      text-align: center;
+      min-height: 16px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <svg width="52" height="52" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+        <rect width="512" height="512" rx="112" fill="#1b1714"/>
+        <circle cx="256" cy="256" r="190" fill="#2c2621" stroke="#b68f56" stroke-width="10"/>
+        <circle cx="256" cy="256" r="142" stroke="#c59b5f" stroke-width="10" stroke-dasharray="140 28 140 28" stroke-linecap="round"/>
+        <rect x="196" y="196" width="120" height="120" rx="22" fill="#8b6f4e" stroke="#d1ac72" stroke-width="6"/>
+        <circle cx="256" cy="256" r="34" fill="#d1ac72"/>
+        <circle cx="256" cy="256" r="20" fill="#26221e"/>
+        <circle cx="154" cy="154" r="24" fill="#f3eee3"/>
+        <circle cx="358" cy="154" r="24" fill="#221f1c" stroke="#8b7d70" stroke-width="4"/>
+        <circle cx="358" cy="358" r="24" fill="#f3eee3"/>
+        <circle cx="154" cy="358" r="24" fill="#221f1c" stroke="#8b7d70" stroke-width="4"/>
+      </svg>
+      <div>
+        <h1>ORBITO 3D</h1>
+        <p>Shifting-Orbit Strategy Board Game</p>
+      </div>
+    </div>
+
+    <span class="pill">${badgeLabel}</span>
+    <p class="status-text">${statusMessage}</p>
+
+    <div class="room-box">
+      <div>
+        <div class="code-label">Private Room Code</div>
+        <div class="code-value" id="roomCode">${safeCode}</div>
+      </div>
+      <button type="button" class="btn-secondary" style="width:auto;border-radius:12px;padding:9px 13px;" id="copyCodeBtn">Copy Code</button>
+    </div>
+
+    <a class="btn btn-primary" id="openAppBtn" href="${escapeHtml(androidIntentUrl)}">
+      Open Orbito 3D App
+    </a>
+
+    ${
+      safeApkHref
+        ? `<a class="btn btn-apk" href="${safeApkHref}" rel="noopener noreferrer">Download Orbito-3D.apk (Android 9+)</a>`
+        : `<div class="btn btn-apk" style="cursor:default;opacity:0.9;">Don&apos;t have the app? Ask your friend for Orbito-3D.apk</div>`
+    }
+
+    <div class="row">
+      <a class="btn btn-secondary" href="${escapeHtml(webJoinUrl)}">Play in Browser</a>
+      <button type="button" class="btn btn-secondary" id="copyLinkBtn">Copy Room Link</button>
+    </div>
+
+    <section class="steps">
+      <strong>Android Install Guide (Android 9.0+)</strong>
+      <ol>
+        <li>Download <strong>Orbito-3D.apk</strong>${safeApkHref ? ' using the button above' : ' from your friend on WhatsApp'}.</li>
+        <li>Tap the APK file and allow <strong>Install unknown apps</strong> if prompted.</li>
+        <li>Open Orbito 3D and tap <strong>Create Room → Join</strong> with code <strong>${safeCode}</strong>, or tap the invite link again.</li>
+      </ol>
+    </section>
+
+    <p class="hint" id="actionHint"></p>
+  </main>
+
+  <script>
+    (function () {
+      var data = ${inlineData};
+      var hint = document.getElementById('actionHint');
+      var copyBtn = document.getElementById('copyCodeBtn');
+      var copyLinkBtn = document.getElementById('copyLinkBtn');
+      var openBtn = document.getElementById('openAppBtn');
+
+      if (copyBtn) {
+        copyBtn.addEventListener('click', function () {
+          if (navigator.clipboard && data.code) {
+            navigator.clipboard.writeText(data.code).then(function () {
+              hint.textContent = 'Room code ' + data.code + ' copied!';
+            }).catch(function () {
+              hint.textContent = 'Copy code manually: ' + data.code;
+            });
+          }
+        });
+      }
+
+      if (copyLinkBtn) {
+        copyLinkBtn.addEventListener('click', function () {
+          if (navigator.clipboard) {
+            navigator.clipboard.writeText(window.location.href).then(function () {
+              hint.textContent = 'Invite link copied!';
+            }).catch(function () {});
+          }
+        });
+      }
+
+      if (openBtn) {
+        openBtn.addEventListener('click', function (ev) {
+          var ua = navigator.userAgent || '';
+          var isAndroid = /Android/i.test(ua);
+          if (!isAndroid) {
+            ev.preventDefault();
+            window.location.href = data.webJoinUrl;
+            return;
+          }
+          // Try custom scheme immediately after intent navigation as secondary trigger
+          setTimeout(function () {
+            if (!document.hidden) {
+              hint.textContent = 'If Orbito 3D did not open, download Orbito-3D.apk or tap Play in Browser.';
+            }
+          }, 1400);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
+
+loadPersistedRooms();
+
 setInterval(() => {
   const now = Date.now();
+  let removed = false;
   for (const [code, room] of rooms.entries()) {
     const anyConnected =
       Boolean(room.players.white?.connected) || Boolean(room.players.black?.connected);
     const age = now - room.lastActivityAt;
     if ((!anyConnected && age > DISCONNECTED_ROOM_TTL_MS) || age > ROOM_IDLE_TTL_MS) {
       rooms.delete(code);
+      removed = true;
     }
   }
+  if (removed) scheduleRoomPersist();
 }, 60_000);
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', true);
   app.use(express.json({ limit: '16kb' }));
 
   app.use('/api', (req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const origin = req.get('origin');
+    if (origin && !isOriginAllowed(origin)) {
+      res.status(403).json({ error: 'Origin not allowed.' });
+      return;
+    }
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
     if (req.method === 'OPTIONS') {
@@ -569,8 +1152,9 @@ async function startServer() {
   app.get('/.well-known/assetlinks.json', (_req, res) => {
     const pkg = process.env.ANDROID_PACKAGE_NAME?.trim();
     const rawFingerprints = process.env.ANDROID_SHA256_FINGERPRINT?.trim();
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Cache-Control', 'public, max-age=300');
     if (!pkg || !rawFingerprints) {
-      res.setHeader('Content-Type', 'application/json');
       res.json([]);
       return;
     }
@@ -578,7 +1162,6 @@ async function startServer() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    res.setHeader('Content-Type', 'application/json');
     res.json([
       {
         relation: ['delegate_permission/common.handle_all_urls'],
@@ -592,7 +1175,12 @@ async function startServer() {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, activeRooms: rooms.size });
+    res.json({
+      ok: true,
+      activeRooms: rooms.size,
+      waitingMatchmaking: matchmakingQueue.length,
+      uptimeSeconds: Math.floor(process.uptime()),
+    });
   });
 
   app.get('/api/rooms/:code', (req, res) => {
@@ -615,7 +1203,7 @@ async function startServer() {
       res.json({
         exists: false,
         code: cleanCode,
-        reason: `Room ${cleanCode} was not found or has expired.`,
+        reason: `Room ${cleanCode} was not found, has expired, or the server restarted.`,
       });
       return;
     }
@@ -635,40 +1223,108 @@ async function startServer() {
     });
   });
 
-  app.get('/api/config', (_req, res) => {
-    const candidates = [process.env.PUBLIC_SERVER_URL, process.env.APP_URL];
-    let validAppUrl: string | null = null;
-    for (const raw of candidates) {
-      if (raw && raw !== 'MY_APP_URL' && /^https?:\/\//i.test(raw)) {
-        validAppUrl = raw.replace(/\/+$/, '');
-        break;
-      }
-    }
-    res.json({ shareBaseUrl: validAppUrl });
+  app.get('/api/config', (req, res) => {
+    const shareBaseUrl = resolvePublicShareBaseUrl(req) || null;
+    const apkDownloadUrl = resolveApkDownloadUrl();
+    const androidPackageName =
+      process.env.ANDROID_PACKAGE_NAME?.trim() || 'com.orbito3d.app';
+    const appLinksConfigured = Boolean(
+      process.env.ANDROID_SHA256_FINGERPRINT?.trim()
+    );
+    res.json({
+      shareBaseUrl,
+      apkDownloadUrl,
+      androidPackageName,
+      appLinksConfigured,
+    });
+  });
+
+  app.get('/join/:code', (req, res) => {
+    const rawCode =
+      typeof req.params.code === 'string'
+        ? req.params.code.trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12)
+        : '';
+    const validCode = ROOM_CODE_REGEX.test(rawCode);
+    const room = validCode ? rooms.get(rawCode) : undefined;
+    const openSeats = room
+      ? (room.players.white ? 0 : 1) + (room.players.black ? 0 : 1)
+      : 0;
+
+    const html = renderJoinFallbackHtml({
+      code: rawCode,
+      validCode,
+      roomExists: Boolean(room),
+      roomFull: Boolean(room && openSeats === 0),
+      hostNickname:
+        room?.players.white?.nickname ?? room?.players.black?.nickname ?? null,
+      publicBaseUrl: resolvePublicShareBaseUrl(req),
+      apkDownloadUrl: resolveApkDownloadUrl(),
+      androidPackage: process.env.ANDROID_PACKAGE_NAME?.trim() || 'com.orbito3d.app',
+    });
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(html);
+  });
+
+  app.get('/join', (_req, res) => {
+    res.redirect('/');
   });
 
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 8192 });
 
+  const heartbeatInterval = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (socketAlive.get(client) === false) {
+        client.terminate();
+        continue;
+      }
+      socketAlive.set(client, false);
+      try {
+        client.ping();
+      } catch {
+        client.terminate();
+      }
+    }
+  }, WS_HEARTBEAT_INTERVAL_MS);
+
   server.on('upgrade', (request, socket, head) => {
     const pathname = (request.url || '').split('?')[0];
-    if (pathname === '/ws') {
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
-    } else {
+    if (pathname !== '/ws') {
       socket.destroy();
+      return;
     }
+    const origin = request.headers.origin;
+    if (!isOriginAllowed(origin)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
   });
 
   wss.on('connection', (ws) => {
     socketContexts.set(ws, { roomCode: null, seat: null });
+    socketAlive.set(ws, true);
+
+    ws.on('pong', () => {
+      socketAlive.set(ws, true);
+    });
 
     ws.on('message', (data) => {
+      socketAlive.set(ws, true);
       handleMessage(ws, data.toString());
     });
 
     ws.on('close', () => {
+      removeFromMatchmakingQueue(ws);
+      detachSocketFromCurrentRoom(ws, false);
+    });
+
+    ws.on('error', () => {
       removeFromMatchmakingQueue(ws);
       detachSocketFromCurrentRoom(ws, false);
     });
@@ -716,6 +1372,29 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal} — persisting rooms & closing server...`);
+    clearInterval(heartbeatInterval);
+    persistRoomsSync();
+    for (const client of wss.clients) {
+      try {
+        client.close(1001, 'Server restarting');
+      } catch {
+        // ignore close failure
+      }
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2500).unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(

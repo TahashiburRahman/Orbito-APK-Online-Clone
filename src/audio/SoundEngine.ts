@@ -67,6 +67,17 @@ class SoundEngine {
     this.ensureContext();
   }
 
+  public setAppActive(active: boolean): void {
+    if (!this.ctx) return;
+    if (!active) {
+      if (this.ctx.state === 'running') {
+        void this.ctx.suspend().catch(() => {});
+      }
+    } else if (this.musicEnabled && this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+  }
+
   public isSoundEnabled(): boolean {
     return this.soundEnabled;
   }

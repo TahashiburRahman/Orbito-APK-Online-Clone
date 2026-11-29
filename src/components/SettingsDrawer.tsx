@@ -28,8 +28,10 @@ import {
   formatHostLabel,
   isPrivateDevPreviewOrigin,
   normalizeServerUrl,
+  type OnlineBackendMode,
   testHostedServerHealth,
 } from '../utils/serverConfig.ts';
+import type { FirebaseAuthUserSummary } from '../firebase/firebaseClient.ts';
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -54,6 +56,12 @@ interface SettingsDrawerProps {
     origin: string;
     error?: string;
   };
+  backendMode: OnlineBackendMode;
+  onSetBackendMode: (mode: OnlineBackendMode) => void;
+  firebaseAvailable: boolean;
+  firebaseUser: FirebaseAuthUserSummary | null;
+  onSignInGoogle: () => Promise<boolean>;
+  onSignOutGoogle: () => Promise<void>;
   onToast?: (msg: string) => void;
   onClose: () => void;
 }
@@ -77,6 +85,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   activeServerOrigin,
   isCustomServer,
   onSetHostedServerUrl,
+  backendMode,
+  onSetBackendMode,
+  firebaseAvailable,
+  firebaseUser,
+  onSignInGoogle,
+  onSignOutGoogle,
   onToast,
   onClose,
 }) => {
@@ -360,103 +374,181 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               </div>
             </button>
 
-            {/* Hosted Online Server (Unified Web & APK) */}
+            {/* Online Backend (Firebase Mini Server or Dedicated WS Server) */}
             <div className="rounded-2xl border border-[#E8C8A0]/12 bg-[#FAF3EA]/5 p-3.5 space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 text-sm font-semibold text-[#FAF3EA]">
                   <Globe className="h-4 w-4 text-[#DDA35D]" />
                   <span>Online Server</span>
                 </div>
-                <button
-                  type="button"
-                  disabled={serverChecking || !activeServerOrigin}
-                  onClick={() => void handleTestCurrent()}
-                  className="text-xs font-semibold text-[#DDA35D] hover:underline disabled:opacity-40"
-                >
-                  {serverChecking ? 'Checking…' : 'Test'}
-                </button>
+                {backendMode === 'server' && (
+                  <button
+                    type="button"
+                    disabled={serverChecking || !activeServerOrigin}
+                    onClick={() => void handleTestCurrent()}
+                    className="text-xs font-semibold text-[#DDA35D] hover:underline disabled:opacity-40"
+                  >
+                    {serverChecking ? 'Checking…' : 'Test'}
+                  </button>
+                )}
               </div>
 
-              <div className="truncate font-mono text-[11px] text-[#B8A394]">
-                {formatHostLabel(activeServerOrigin)}
-              </div>
-
-              {isPreviewHost && (
-                <p className="text-[11px] leading-snug text-[#F2D9BD]">
-                  Preview servers block external friends. Point both Web &amp; APK to one public hosted URL.
-                </p>
-              )}
-
-              <div className="flex gap-1.5">
-                <input
-                  type="url"
-                  value={serverDraft}
-                  onChange={(e) => setServerDraft(e.target.value)}
-                  placeholder="https://your-server.run.app"
-                  className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#160F0B] px-2.5 py-2 font-mono text-[11px] text-[#FAF3EA] placeholder-[#B8A394]/60 outline-none focus:border-[#DDA35D]"
-                />
-                <button
-                  type="button"
-                  disabled={serverChecking || !serverDraft.trim()}
-                  onClick={() => void handleSaveAndVerifyServer(serverDraft)}
-                  className="inline-flex items-center justify-center rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/10 px-3 py-2 text-xs font-semibold text-[#FAF3EA] transition active:scale-95 disabled:opacity-40"
-                >
-                  {serverChecking ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    'Save'
-                  )}
-                </button>
-              </div>
-
-              {(sharedSuggestion || isCustomServer) && (
-                <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                  {sharedSuggestion && (
-                    <button
-                      type="button"
-                      disabled={serverChecking}
-                      onClick={() => {
-                        setServerDraft(sharedSuggestion);
-                        void handleSaveAndVerifyServer(sharedSuggestion);
-                      }}
-                      className="font-semibold text-[#DDA35D] hover:underline"
-                    >
-                      Use Shared App URL
-                    </button>
-                  )}
-                  {isCustomServer && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const res = onSetHostedServerUrl(null);
-                        setServerDraft(res.origin);
-                        setServerFeedback(null);
-                        onToast?.('Reset to default server');
-                      }}
-                      className="inline-flex items-center gap-1 text-[#B8A394] hover:text-[#FAF3EA]"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Reset
-                    </button>
-                  )}
+              {firebaseAvailable && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetBackendMode('firebase');
+                      setServerFeedback(null);
+                      onToast?.('Switched to Firebase Mini Server');
+                    }}
+                    className={`rounded-xl border px-2 py-2 text-[11px] font-semibold transition active:scale-95 ${
+                      backendMode === 'firebase'
+                        ? 'border-[#FAF3EA]/60 bg-[#C84E32] text-[#FAF3EA]'
+                        : 'border-[#E8C8A0]/12 bg-[#160F0B]/70 text-[#B8A394] hover:text-[#FAF3EA]'
+                    }`}
+                  >
+                    Firebase Mini
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSetBackendMode('server');
+                      setServerFeedback(null);
+                      onToast?.('Switched to Dedicated WS Server');
+                    }}
+                    className={`rounded-xl border px-2 py-2 text-[11px] font-semibold transition active:scale-95 ${
+                      backendMode === 'server'
+                        ? 'border-[#FAF3EA]/60 bg-[#C84E32] text-[#FAF3EA]'
+                        : 'border-[#E8C8A0]/12 bg-[#160F0B]/70 text-[#B8A394] hover:text-[#FAF3EA]'
+                    }`}
+                  >
+                    Dedicated Server
+                  </button>
                 </div>
               )}
 
-              {serverFeedback && (
-                <div
-                  className={`flex items-start gap-1.5 text-[11px] leading-snug ${
-                    serverFeedback.kind === 'ok'
-                      ? 'text-[#7FD199]'
-                      : 'text-[#FF9D9D]'
-                  }`}
-                >
-                  {serverFeedback.kind === 'ok' ? (
-                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span>{serverFeedback.text}</span>
+              {backendMode === 'firebase' ? (
+                <div className="space-y-2 text-[11px]">
+                  <p className="leading-snug text-[#DFCBBB]">
+                    Google Cloud Firestore mini server for quick team demos &amp; pitch testing. Switch to Dedicated Server anytime.
+                  </p>
+                  <div className="rounded-xl border border-[#E8C8A0]/12 bg-[#160F0B] px-2.5 py-2 text-[#FAF3EA]">
+                    {firebaseUser ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium">
+                          {firebaseUser.email || firebaseUser.displayName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void onSignOutGoogle().then(() =>
+                              onToast?.('Signed out of Firebase')
+                            );
+                          }}
+                          className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
+                        >
+                          Sign Out
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[#B8A394]">Not signed in</span>
+                        <button
+                          type="button"
+                          onClick={() => void onSignInGoogle()}
+                          className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
+                        >
+                          Sign in with Google
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
+              ) : (
+                <>
+                  <div className="truncate font-mono text-[11px] text-[#B8A394]">
+                    {formatHostLabel(activeServerOrigin)}
+                  </div>
+
+                  {isPreviewHost && (
+                    <p className="text-[11px] leading-snug text-[#F2D9BD]">
+                      Preview servers block external friends. Point both Web &amp; APK to one public hosted URL.
+                    </p>
+                  )}
+
+                  <div className="flex gap-1.5">
+                    <input
+                      type="url"
+                      value={serverDraft}
+                      onChange={(e) => setServerDraft(e.target.value)}
+                      placeholder="https://your-server.run.app"
+                      className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#160F0B] px-2.5 py-2 font-mono text-[11px] text-[#FAF3EA] placeholder-[#B8A394]/60 outline-none focus:border-[#DDA35D]"
+                    />
+                    <button
+                      type="button"
+                      disabled={serverChecking || !serverDraft.trim()}
+                      onClick={() => void handleSaveAndVerifyServer(serverDraft)}
+                      className="inline-flex items-center justify-center rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/10 px-3 py-2 text-xs font-semibold text-[#FAF3EA] transition active:scale-95 disabled:opacity-40"
+                    >
+                      {serverChecking ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        'Save'
+                      )}
+                    </button>
+                  </div>
+
+                  {(sharedSuggestion || isCustomServer) && (
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      {sharedSuggestion && (
+                        <button
+                          type="button"
+                          disabled={serverChecking}
+                          onClick={() => {
+                            setServerDraft(sharedSuggestion);
+                            void handleSaveAndVerifyServer(sharedSuggestion);
+                          }}
+                          className="font-semibold text-[#DDA35D] hover:underline"
+                        >
+                          Use Shared App URL
+                        </button>
+                      )}
+                      {isCustomServer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const res = onSetHostedServerUrl(null);
+                            setServerDraft(res.origin);
+                            setServerFeedback(null);
+                            onToast?.('Reset to default server');
+                          }}
+                          className="inline-flex items-center gap-1 text-[#B8A394] hover:text-[#FAF3EA]"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          Reset
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {serverFeedback && (
+                    <div
+                      className={`flex items-start gap-1.5 text-[11px] leading-snug ${
+                        serverFeedback.kind === 'ok'
+                          ? 'text-[#7FD199]'
+                          : 'text-[#FF9D9D]'
+                      }`}
+                    >
+                      {serverFeedback.kind === 'ok' ? (
+                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>{serverFeedback.text}</span>
+                    </div>
+                  )}
+                </>
               )}
             </div>
 

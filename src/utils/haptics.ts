@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
+
 const VIBRATION_PREF_KEY = 'orbito_vibration_enabled';
 
 function readPref(): boolean {
@@ -28,8 +31,8 @@ export function setVibrationEnabled(enabled: boolean): void {
   }
 }
 
-function trigger(pattern: number | number[]): void {
-  if (!vibrationEnabled || typeof navigator === 'undefined') return;
+function triggerWebVibration(pattern: number | number[]): void {
+  if (typeof navigator === 'undefined') return;
   if (typeof navigator.vibrate === 'function') {
     try {
       navigator.vibrate(pattern);
@@ -40,17 +43,45 @@ function trigger(pattern: number | number[]): void {
 }
 
 export function vibrateTap(): void {
-  trigger(10);
+  if (!vibrationEnabled) return;
+  if (Capacitor.isNativePlatform()) {
+    void Haptics.impact({ style: ImpactStyle.Light }).catch(() => {
+      triggerWebVibration(10);
+    });
+    return;
+  }
+  triggerWebVibration(10);
 }
 
 export function vibratePlace(): void {
-  trigger(16);
+  if (!vibrationEnabled) return;
+  if (Capacitor.isNativePlatform()) {
+    void Haptics.impact({ style: ImpactStyle.Medium }).catch(() => {
+      triggerWebVibration(16);
+    });
+    return;
+  }
+  triggerWebVibration(16);
 }
 
 export function vibrateOrbit(): void {
-  trigger(36);
+  if (!vibrationEnabled) return;
+  if (Capacitor.isNativePlatform()) {
+    void Haptics.impact({ style: ImpactStyle.Heavy }).catch(() => {
+      triggerWebVibration(36);
+    });
+    return;
+  }
+  triggerWebVibration(36);
 }
 
 export function vibrateWin(): void {
-  trigger([45, 35, 90]);
+  if (!vibrationEnabled) return;
+  if (Capacitor.isNativePlatform()) {
+    void Haptics.notification({ type: NotificationType.Success }).catch(() => {
+      triggerWebVibration([45, 35, 90]);
+    });
+    return;
+  }
+  triggerWebVibration([45, 35, 90]);
 }
