@@ -88,7 +88,12 @@ function generateRoomCode(): string {
     }
     if (!rooms.has(code)) return code;
   }
-  return crypto.randomBytes(3).toString('hex').toUpperCase();
+  const bytes = crypto.randomBytes(6);
+  let fallback = '';
+  for (let i = 0; i < 6; i++) {
+    fallback += CODE_ALPHABET[bytes[i] % CODE_ALPHABET.length];
+  }
+  return fallback;
 }
 
 function generateSessionToken(): string {
@@ -550,9 +555,14 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '16kb' }));
 
-  app.use('/api', (_req, res, next) => {
+  app.use('/api', (req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
     next();
   });
 
@@ -585,14 +595,55 @@ async function startServer() {
     res.json({ ok: true, activeRooms: rooms.size });
   });
 
+  app.get('/api/rooms/:code', (req, res) => {
+    const cleanCode =
+      typeof req.params.code === 'string'
+        ? req.params.code.trim().toUpperCase()
+        : '';
+
+    if (!ROOM_CODE_REGEX.test(cleanCode)) {
+      res.json({
+        exists: false,
+        code: cleanCode,
+        reason: 'Room code must be 6 letters/numbers (excluding 0, 1, I, O).',
+      });
+      return;
+    }
+
+    const room = rooms.get(cleanCode);
+    if (!room) {
+      res.json({
+        exists: false,
+        code: cleanCode,
+        reason: `Room ${cleanCode} was not found or has expired.`,
+      });
+      return;
+    }
+
+    const snapshot = buildRoomSnapshot(room);
+    const openSeats =
+      (room.players.white ? 0 : 1) + (room.players.black ? 0 : 1);
+    const hostNickname =
+      room.players.white?.nickname ?? room.players.black?.nickname ?? null;
+
+    res.json({
+      exists: true,
+      code: room.code,
+      status: snapshot.status,
+      hostNickname,
+      openSeats,
+    });
+  });
+
   app.get('/api/config', (_req, res) => {
-    const rawAppUrl = process.env.APP_URL;
-    const validAppUrl =
-      rawAppUrl &&
-      rawAppUrl !== 'MY_APP_URL' &&
-      /^https?:\/\//i.test(rawAppUrl)
-        ? rawAppUrl.replace(/\/+$/, '')
-        : null;
+    const candidates = [process.env.PUBLIC_SERVER_URL, process.env.APP_URL];
+    let validAppUrl: string | null = null;
+    for (const raw of candidates) {
+      if (raw && raw !== 'MY_APP_URL' && /^https?:\/\//i.test(raw)) {
+        validAppUrl = raw.replace(/\/+$/, '');
+        break;
+      }
+    }
     res.json({ shareBaseUrl: validAppUrl });
   });
 

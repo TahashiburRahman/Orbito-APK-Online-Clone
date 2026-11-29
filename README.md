@@ -90,7 +90,8 @@ A tactile 3D web and mobile strategy board game modeled after the **FlexiQ Orbit
     ├── utils/
     │   ├── haptics.ts
     │   ├── playerProfile.ts   # LocalStorage profile, XP/levels, Orbito Coins, skin ownership
-    │   └── runtimeEnv.ts      # Web / PWA / Capacitor APK runtime detection & error formatting
+    │   ├── runtimeEnv.ts      # Web / PWA / Capacitor APK runtime detection & error formatting
+    │   └── serverConfig.ts    # Hosted server URL resolution, health checks & room sessionStorage
     └── components/
         ├── AppErrorBoundary.tsx # React crash fallback with cache-reset & reload recovery
         ├── TitleScreen.tsx    # Top avatar/XP/coins bar, unified VS modal, room lobby, Shop tray
@@ -127,8 +128,8 @@ NODE_ENV=production npm start
 
 | Variable | Purpose |
 | --- | --- |
-| `APP_URL` | Public HTTPS origin used to generate `?room=CODE` invite links (`GET /api/config`). |
-| `VITE_SERVER_URL` | Optional backend origin baked into `dist/` for Capacitor/WebView APK builds so `VS Online` & `Create Room` connect to your hosted server instead of `localhost`. |
+| `APP_URL` / `PUBLIC_SERVER_URL` | Public HTTPS origin used to generate `?room=CODE` invite links (`GET /api/config`). |
+| `VITE_SERVER_URL` | Hosted backend origin baked into Web & Capacitor/WebView APK `dist/` builds so `VS Online` & `Create Room` connect to one shared server (also editable at runtime in **Settings → Online Server**). |
 | `ANDROID_PACKAGE_NAME` | Android application ID (e.g. `com.orbito3d.app`) served at `/.well-known/assetlinks.json`. |
 | `ANDROID_SHA256_FINGERPRINT` | Comma-separated SHA-256 signing certificate fingerprints for fullscreen TWA APK verification. |
 

@@ -58,3 +58,13 @@ export type ServerToClientMessage =
       type: 'room:error';
       message: string;
     };
+
+export interface RoomLookupResponse {
+  exists: boolean;
+  code: string;
+  status?: 'waiting' | 'playing' | 'finished';
+  hostNickname?: string | null;
+  openSeats?: number;
+  reason?: string;
+}
+

@@ -1,12 +1,16 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Box,
+  Check,
   Download,
+  Globe,
   HelpCircle,
   Loader2,
   Lock,
   Music,
   Palette,
+  RotateCcw,
   ShoppingBag,
   Smartphone,
   Star,
@@ -19,6 +23,13 @@ import {
   BOARD_THEMES,
   type BoardThemeId,
 } from '../three/boardThemes.ts';
+import {
+  deriveSharedPreviewOrigin,
+  formatHostLabel,
+  isPrivateDevPreviewOrigin,
+  normalizeServerUrl,
+  testHostedServerHealth,
+} from '../utils/serverConfig.ts';
 
 interface SettingsDrawerProps {
   open: boolean;
@@ -36,6 +47,14 @@ interface SettingsDrawerProps {
   onToggleVibration: () => void;
   onOpenRules: () => void;
   onRateApp: () => void;
+  activeServerOrigin: string;
+  isCustomServer: boolean;
+  onSetHostedServerUrl: (rawUrl: string | null) => {
+    ok: boolean;
+    origin: string;
+    error?: string;
+  };
+  onToast?: (msg: string) => void;
   onClose: () => void;
 }
 
@@ -55,9 +74,85 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onToggleVibration,
   onOpenRules,
   onRateApp,
+  activeServerOrigin,
+  isCustomServer,
+  onSetHostedServerUrl,
+  onToast,
   onClose,
 }) => {
+  const [serverDraft, setServerDraft] = useState(activeServerOrigin);
+  const [serverChecking, setServerChecking] = useState(false);
+  const [serverFeedback, setServerFeedback] = useState<{
+    kind: 'ok' | 'error';
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setServerDraft(activeServerOrigin);
+    setServerFeedback(null);
+  }, [activeServerOrigin, open]);
+
   if (!open) return null;
+
+  const isPreviewHost = isPrivateDevPreviewOrigin(activeServerOrigin);
+  const sharedSuggestion = deriveSharedPreviewOrigin(activeServerOrigin);
+
+  const handleSaveAndVerifyServer = async (rawTarget: string) => {
+    const normalized = normalizeServerUrl(rawTarget);
+    if (normalized.error || !normalized.url) {
+      setServerFeedback({
+        kind: 'error',
+        text: normalized.error ?? 'Enter a valid server URL.',
+      });
+      return;
+    }
+
+    setServerChecking(true);
+    setServerFeedback(null);
+    const probe = await testHostedServerHealth(normalized.url);
+    setServerChecking(false);
+
+    if (!probe.ok) {
+      setServerFeedback({
+        kind: 'error',
+        text: probe.error ?? 'Could not reach that server URL.',
+      });
+      return;
+    }
+
+    const result = onSetHostedServerUrl(normalized.url);
+    if (!result.ok) {
+      setServerFeedback({
+        kind: 'error',
+        text: result.error ?? 'Failed to save server URL.',
+      });
+      return;
+    }
+
+    setServerFeedback({
+      kind: 'ok',
+      text: `Connected to ${formatHostLabel(normalized.url)}`,
+    });
+    onToast?.('Hosted server updated');
+  };
+
+  const handleTestCurrent = async () => {
+    setServerChecking(true);
+    setServerFeedback(null);
+    const probe = await testHostedServerHealth(activeServerOrigin);
+    setServerChecking(false);
+    if (probe.ok) {
+      setServerFeedback({
+        kind: 'ok',
+        text: `Server reachable (${probe.activeRooms ?? 0} active rooms)`,
+      });
+    } else {
+      setServerFeedback({
+        kind: 'error',
+        text: probe.error ?? 'Server unreachable.',
+      });
+    }
+  };
 
   return (
     <div
@@ -264,6 +359,106 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </div>
               </div>
             </button>
+
+            {/* Hosted Online Server (Unified Web & APK) */}
+            <div className="rounded-2xl border border-[#E8C8A0]/12 bg-[#FAF3EA]/5 p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-[#FAF3EA]">
+                  <Globe className="h-4 w-4 text-[#DDA35D]" />
+                  <span>Online Server</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={serverChecking || !activeServerOrigin}
+                  onClick={() => void handleTestCurrent()}
+                  className="text-xs font-semibold text-[#DDA35D] hover:underline disabled:opacity-40"
+                >
+                  {serverChecking ? 'Checking…' : 'Test'}
+                </button>
+              </div>
+
+              <div className="truncate font-mono text-[11px] text-[#B8A394]">
+                {formatHostLabel(activeServerOrigin)}
+              </div>
+
+              {isPreviewHost && (
+                <p className="text-[11px] leading-snug text-[#F2D9BD]">
+                  Preview servers block external friends. Point both Web &amp; APK to one public hosted URL.
+                </p>
+              )}
+
+              <div className="flex gap-1.5">
+                <input
+                  type="url"
+                  value={serverDraft}
+                  onChange={(e) => setServerDraft(e.target.value)}
+                  placeholder="https://your-server.run.app"
+                  className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#160F0B] px-2.5 py-2 font-mono text-[11px] text-[#FAF3EA] placeholder-[#B8A394]/60 outline-none focus:border-[#DDA35D]"
+                />
+                <button
+                  type="button"
+                  disabled={serverChecking || !serverDraft.trim()}
+                  onClick={() => void handleSaveAndVerifyServer(serverDraft)}
+                  className="inline-flex items-center justify-center rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/10 px-3 py-2 text-xs font-semibold text-[#FAF3EA] transition active:scale-95 disabled:opacity-40"
+                >
+                  {serverChecking ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    'Save'
+                  )}
+                </button>
+              </div>
+
+              {(sharedSuggestion || isCustomServer) && (
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  {sharedSuggestion && (
+                    <button
+                      type="button"
+                      disabled={serverChecking}
+                      onClick={() => {
+                        setServerDraft(sharedSuggestion);
+                        void handleSaveAndVerifyServer(sharedSuggestion);
+                      }}
+                      className="font-semibold text-[#DDA35D] hover:underline"
+                    >
+                      Use Shared App URL
+                    </button>
+                  )}
+                  {isCustomServer && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const res = onSetHostedServerUrl(null);
+                        setServerDraft(res.origin);
+                        setServerFeedback(null);
+                        onToast?.('Reset to default server');
+                      }}
+                      className="inline-flex items-center gap-1 text-[#B8A394] hover:text-[#FAF3EA]"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Reset
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {serverFeedback && (
+                <div
+                  className={`flex items-start gap-1.5 text-[11px] leading-snug ${
+                    serverFeedback.kind === 'ok'
+                      ? 'text-[#7FD199]'
+                      : 'text-[#FF9D9D]'
+                  }`}
+                >
+                  {serverFeedback.kind === 'ok' ? (
+                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span>{serverFeedback.text}</span>
+                </div>
+              )}
+            </div>
 
             {/* Export 3D GLB Model */}
             <button

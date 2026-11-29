@@ -40,8 +40,8 @@ This file documents the architecture, invariants, and verification workflow for 
    - `vite.config.ts` generates the Web App Manifest and Workbox Service Worker (`devOptions.enabled: true`).
    - Keep `assets/aistudio/**` in `workbox.globIgnores` so chat reference PNGs are never precached into the offline APK bundle.
    - Keep `/api/`, `/ws`, and `/.well-known/` in `workbox.navigateFallbackDenylist`.
-   - `src/network/useOnlineRoom.ts` must respect optional `VITE_SERVER_URL` so Capacitor/WebView APKs (`capacitor://`, `https://localhost`, `file://`) can connect to a hosted multiplayer server, and enforces an 8s connect timeout + bounded reconnect attempts with runtime-aware error messages (`src/utils/runtimeEnv.ts`).
-   - `server.ts` serves `/.well-known/assetlinks.json` (configured via `ANDROID_PACKAGE_NAME` and `ANDROID_SHA256_FINGERPRINT`) and CORS headers on `/api/*`.
+   - `src/network/useOnlineRoom.ts` and `src/utils/serverConfig.ts` resolve a single hosted server origin (`localStorage` override → `VITE_SERVER_URL` → `window.location.origin`), verify rooms via `GET /api/rooms/:code`, persist reconnect tokens in `sessionStorage`, and ensure Web/preview/APK share one hosted server & public `?room=CODE` invite URLs.
+   - `server.ts` serves `/.well-known/assetlinks.json` (configured via `ANDROID_PACKAGE_NAME` and `ANDROID_SHA256_FINGERPRINT`) and CORS headers (`GET, OPTIONS`) on `/api/*`.
 
 ---
 

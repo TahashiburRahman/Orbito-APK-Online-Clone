@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Bot,
@@ -27,6 +27,13 @@ import type { OnlineRoomHook } from '../network/useOnlineRoom.ts';
 import { PWAInstallButton } from '../pwa/PWAInstallButton.tsx';
 import { useOnlineStatus } from '../pwa/useOnlineStatus.ts';
 import { getLevelInfo, type PlayerProfile } from '../utils/playerProfile.ts';
+import {
+  deriveSharedPreviewOrigin,
+  formatHostLabel,
+  isPrivateDevPreviewOrigin,
+  normalizeServerUrl,
+  testHostedServerHealth,
+} from '../utils/serverConfig.ts';
 
 interface TitleScreenProps {
   initialRoomCode: string | null;
@@ -70,6 +77,16 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const [joinCode, setJoinCode] = useState(initialRoomCode ?? '');
   const [copiedCode, setCopiedCode] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [inviteStatus, setInviteStatus] = useState<{
+    state: 'idle' | 'checking' | 'joining' | 'error';
+    message: string | null;
+  }>({ state: 'idle', message: null });
+  const [serverDraft, setServerDraft] = useState(online.activeServerOrigin);
+  const [showServerSetup, setShowServerSetup] = useState(false);
+  const [serverTesting, setServerTesting] = useState(false);
+  const [serverError, setServerError] = useState<string | null>(null);
+  const [inviteRetryTick, setInviteRetryTick] = useState(0);
+  const autoJoinedCodeRef = useRef<string | null>(null);
 
   const levelInfo = getLevelInfo(profile.xp);
 
@@ -78,15 +95,84 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   }, [profile.username]);
 
   useEffect(() => {
+    setServerDraft(online.activeServerOrigin);
+  }, [online.activeServerOrigin]);
+
+  useEffect(() => {
     if (initialRoomCode) {
       setActiveSheet('room');
       setJoinCode(initialRoomCode);
     }
   }, [initialRoomCode]);
 
+  // Auto-check and join when arriving from a shared ?room=CODE invite link
+  const { lookupRoom, joinRoom, room: onlineRoomSnapshot } = online;
+  useEffect(() => {
+    if (!initialRoomCode) return;
+    if (onlineRoomSnapshot) return;
+    if (autoJoinedCodeRef.current === initialRoomCode && inviteRetryTick === 0) return;
+
+    let cancelled = false;
+    setInviteStatus({
+      state: 'checking',
+      message: `Checking room ${initialRoomCode}…`,
+    });
+
+    lookupRoom(initialRoomCode).then((lookup) => {
+      if (cancelled) return;
+      autoJoinedCodeRef.current = initialRoomCode;
+
+      if (!lookup.exists) {
+        setInviteStatus({
+          state: 'error',
+          message:
+            lookup.reason ??
+            `Room ${initialRoomCode} was not found or has expired.`,
+        });
+        return;
+      }
+
+      if ((lookup.openSeats ?? 0) === 0) {
+        setInviteStatus({
+          state: 'error',
+          message: `Room ${initialRoomCode} already has 2 players.`,
+        });
+        return;
+      }
+
+      const hostLabel = lookup.hostNickname
+        ? `hosted by ${lookup.hostNickname}`
+        : 'ready';
+      setInviteStatus({
+        state: 'joining',
+        message: `Room ${initialRoomCode} (${hostLabel}) — joining match…`,
+      });
+      joinRoom(initialRoomCode, profile.username);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    initialRoomCode,
+    onlineRoomSnapshot,
+    lookupRoom,
+    joinRoom,
+    profile.username,
+    inviteRetryTick,
+  ]);
+
   useEffect(() => {
     if (online.room) {
       setActiveSheet(null);
+      setInviteStatus({ state: 'idle', message: null });
+      if (
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).has('room')
+      ) {
+        const cleanUrl = `${window.location.pathname}${window.location.hash}`;
+        window.history.replaceState({}, '', cleanUrl);
+      }
     }
   }, [online.room]);
 
@@ -109,12 +195,40 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       !hasIncomingRematch
   );
 
-  const shareUrl = activeRoom
-    ? `${online.shareBaseUrl}/?room=${activeRoom.code}`
-    : '';
-  const isDevPreviewUrl =
-    typeof window !== 'undefined' &&
-    window.location.hostname.includes('ais-dev-');
+  const shareBase = online.shareBaseUrl || online.activeServerOrigin;
+  const shareUrl =
+    activeRoom && shareBase ? `${shareBase}/?room=${activeRoom.code}` : '';
+  const isPreviewHost = isPrivateDevPreviewOrigin(shareBase);
+  const sharedSuggestion = deriveSharedPreviewOrigin(online.activeServerOrigin);
+  const needsHostedUrl = !online.activeServerOrigin || isPreviewHost;
+
+  const handleConnectHostedServer = async (rawTarget: string) => {
+    const normalized = normalizeServerUrl(rawTarget);
+    if (normalized.error || !normalized.url) {
+      setServerError(normalized.error ?? 'Enter a valid server URL.');
+      return;
+    }
+
+    setServerTesting(true);
+    setServerError(null);
+    const probe = await testHostedServerHealth(normalized.url);
+    setServerTesting(false);
+
+    if (!probe.ok) {
+      setServerError(probe.error ?? 'Could not reach that server.');
+      return;
+    }
+
+    const res = online.setCustomServerUrl(normalized.url);
+    if (!res.ok) {
+      setServerError(res.error ?? 'Could not save server URL.');
+      return;
+    }
+
+    setShowServerSetup(false);
+    setServerError(null);
+    onOfflineToast(`Connected to ${formatHostLabel(normalized.url)}`);
+  };
 
   const commitUsername = () => {
     setIsEditingName(false);
@@ -512,12 +626,34 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </button>
               </div>
 
-              {isDevPreviewUrl && (
-                <p className="rounded-xl border border-[#DDA35D]/30 bg-[#DDA35D]/10 px-3 py-2 text-[11px] leading-snug text-[#EBD6C3]">
-                  Share the public server URL with{' '}
-                  <span className="font-mono text-[#FAF3EA]">?room={activeRoom.code}</span>{' '}
-                  so friends can join directly.
-                </p>
+              {isPreviewHost && (
+                <div className="rounded-xl border border-[#DDA35D]/35 bg-[#DDA35D]/10 px-3 py-2 text-[11px] leading-snug text-[#EBD6C3]">
+                  <p>
+                    You are on a private preview link (<span className="font-mono text-[#FAF3EA]">ais-dev-</span>). Friends will be blocked unless both Web and APK connect to your public hosted server URL.
+                  </p>
+                  {sharedSuggestion && (
+                    <button
+                      type="button"
+                      disabled={serverTesting}
+                      onClick={() => {
+                        setServerDraft(sharedSuggestion);
+                        void handleConnectHostedServer(sharedSuggestion);
+                      }}
+                      className="mt-1.5 inline-flex items-center gap-1 font-semibold text-[#DDA35D] hover:underline"
+                    >
+                      {serverTesting ? 'Connecting…' : 'Switch to Shared App URL'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {!isPreviewHost && online.activeServerOrigin && (
+                <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
+                  <span className="truncate font-mono">
+                    Server: {formatHostLabel(online.activeServerOrigin)}
+                  </span>
+                  <span className="text-[#7FD199]">Ready</span>
+                </div>
               )}
 
               <div className="flex items-center justify-between rounded-xl border border-[#E8C8A0]/10 bg-[#FAF3EA]/5 px-3 py-2 text-xs">
@@ -614,6 +750,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
             type="button"
             onClick={() => {
               onTapFeedback();
+              if (activeRoom && activeRoom.status === 'waiting') {
+                onOfflineToast(
+                  `Room ${activeRoom.code} is already open — share the code above or Cancel Room`
+                );
+                return;
+              }
               setActiveSheet('room');
             }}
             className="flex min-h-[48px] flex-col items-center justify-center gap-1 rounded-2xl py-1.5 text-[#CBB7A6] transition active:scale-95 hover:text-[#FAF3EA]"
@@ -816,6 +958,39 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </button>
               </div>
 
+              {inviteStatus.state !== 'idle' && inviteStatus.message && (
+                <div
+                  role={inviteStatus.state === 'error' ? 'alert' : 'status'}
+                  className={`rounded-xl border px-3 py-2.5 text-xs ${
+                    inviteStatus.state === 'error'
+                      ? 'border-[#E05252]/45 bg-[#E05252]/12 text-[#FF9D9D]'
+                      : 'border-[#DDA35D]/40 bg-[#DDA35D]/12 text-[#F2D9BD]'
+                  }`}
+                >
+                  <div className="flex items-start gap-2">
+                    {inviteStatus.state === 'error' ? (
+                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#FF8A8A]" />
+                    ) : (
+                      <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[#DDA35D]" />
+                    )}
+                    <div className="flex-1 leading-relaxed">{inviteStatus.message}</div>
+                    {inviteStatus.state === 'error' && initialRoomCode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onTapFeedback();
+                          autoJoinedCodeRef.current = null;
+                          setInviteRetryTick((n) => n + 1);
+                        }}
+                        className="shrink-0 rounded-lg border border-[#E05252]/40 bg-[#E05252]/20 px-2.5 py-1 text-[11px] font-semibold text-[#FAF3EA] transition active:scale-95"
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {online.error && (
                 <div
                   role="alert"
@@ -836,6 +1011,105 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               {!isOnline && (
                 <div className="rounded-xl border border-[#DDA35D]/40 bg-[#DDA35D]/10 px-3 py-2 text-xs text-[#F2D9BD]">
                   You appear offline. Reconnect for online rooms, or play Pass Phone / VS Bot offline.
+                </div>
+              )}
+
+              {/* Unified Hosted Server Bar (highlighted when on private dev preview or unconfigured APK) */}
+              {(needsHostedUrl || showServerSetup) && (
+                <div className="space-y-2 rounded-2xl border border-[#DDA35D]/35 bg-[#160F0B]/90 p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[#FAF3EA]">
+                      {!online.activeServerOrigin
+                        ? 'Connect Hosted Server'
+                        : isPreviewHost
+                          ? 'Preview Server Warning'
+                          : 'Hosted Server URL'}
+                    </span>
+                    {!needsHostedUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setShowServerSetup(false)}
+                        className="text-[11px] text-[#B8A394] hover:text-[#FAF3EA]"
+                      >
+                        Hide
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-snug text-[#DFCBBB]">
+                    {!online.activeServerOrigin
+                      ? 'Enter your public server URL so this APK joins the same rooms as Web players.'
+                      : 'Friends cannot open private preview links (ais-dev-). Point Web & APK to one public hosted URL.'}
+                  </p>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="url"
+                      value={serverDraft}
+                      onChange={(e) => setServerDraft(e.target.value)}
+                      placeholder="https://your-server.run.app"
+                      className="min-w-0 flex-1 rounded-xl border border-[#E8C8A0]/15 bg-[#120C09] px-2.5 py-2 font-mono text-[11px] text-[#FAF3EA] placeholder-[#B8A394]/60 outline-none focus:border-[#DDA35D]"
+                    />
+                    <button
+                      type="button"
+                      disabled={serverTesting || !serverDraft.trim()}
+                      onClick={() => void handleConnectHostedServer(serverDraft)}
+                      className="inline-flex items-center justify-center rounded-xl border border-[#E8C8A0]/20 bg-[#FAF3EA]/10 px-3 py-2 text-xs font-semibold text-[#FAF3EA] transition active:scale-95 disabled:opacity-40"
+                    >
+                      {serverTesting ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        'Connect'
+                      )}
+                    </button>
+                  </div>
+                  {(sharedSuggestion || online.isCustomServer) && (
+                    <div className="flex flex-wrap items-center gap-3 text-[11px]">
+                      {sharedSuggestion && (
+                        <button
+                          type="button"
+                          disabled={serverTesting}
+                          onClick={() => {
+                            setServerDraft(sharedSuggestion);
+                            void handleConnectHostedServer(sharedSuggestion);
+                          }}
+                          className="font-semibold text-[#DDA35D] hover:underline"
+                        >
+                          Use Shared App URL
+                        </button>
+                      )}
+                      {online.isCustomServer && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const res = online.setCustomServerUrl(null);
+                            setServerDraft(res.origin);
+                            setServerError(null);
+                            onOfflineToast('Reset to default server');
+                          }}
+                          className="text-[#B8A394] hover:text-[#FAF3EA]"
+                        >
+                          Reset to Default
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {serverError && (
+                    <p className="text-[11px] text-[#FF9D9D]">{serverError}</p>
+                  )}
+                </div>
+              )}
+
+              {!needsHostedUrl && !showServerSetup && (
+                <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
+                  <span className="truncate font-mono">
+                    Host: {formatHostLabel(online.activeServerOrigin)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowServerSetup(true)}
+                    className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
+                  >
+                    Change
+                  </button>
                 </div>
               )}
 

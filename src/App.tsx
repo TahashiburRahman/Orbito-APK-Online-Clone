@@ -103,7 +103,7 @@ export default function App() {
     isVibrationEnabled()
   );
 
-  const online = useOnlineRoom();
+  const online = useOnlineRoom({ initialRoomCode });
   const animTimerRef = useRef<number | null>(null);
   const winModalTimerRef = useRef<number | null>(null);
   const aiTimerRef = useRef<number | null>(null);
@@ -981,6 +981,10 @@ export default function App() {
           setShowSettings(false);
           showToast('Thanks for playing Orbito 3D!');
         }}
+        activeServerOrigin={online.activeServerOrigin}
+        isCustomServer={online.isCustomServer}
+        onSetHostedServerUrl={online.setCustomServerUrl}
+        onToast={showToast}
         onClose={() => setShowSettings(false)}
       />
 

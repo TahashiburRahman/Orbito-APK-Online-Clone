@@ -1,8 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { PlayerColor } from '../game/types.ts';
 import { isNativeApkShell } from '../utils/runtimeEnv.ts';
+import {
+  clearActiveRoomSession,
+  getBuiltInServerUrl,
+  isPrivateDevPreviewOrigin,
+  loadActiveRoomSession,
+  loadSavedServerUrl,
+  normalizeServerUrl,
+  resolveActiveServerOrigin,
+  saveActiveRoomSession,
+  saveCustomServerUrl,
+} from '../utils/serverConfig.ts';
 import type {
   ClientToServerMessage,
+  RoomLookupResponse,
   RoomSnapshot,
   ServerToClientMessage,
 } from './roomTypes.ts';
@@ -19,6 +31,14 @@ export interface OnlineRoomHook {
   error: string | null;
   notice: string | null;
   shareBaseUrl: string;
+  activeServerOrigin: string;
+  isCustomServer: boolean;
+  setCustomServerUrl: (rawUrl: string | null) => {
+    ok: boolean;
+    origin: string;
+    error?: string;
+  };
+  lookupRoom: (code: string) => Promise<RoomLookupResponse>;
   createRoom: (nickname: string) => void;
   joinRoom: (code: string, nickname: string) => void;
   joinRandomMatch: (nickname: string) => void;
@@ -33,20 +53,34 @@ export interface OnlineRoomHook {
   clearError: () => void;
 }
 
-const CONNECT_TIMEOUT_MS = 8000;
+const CONNECT_TIMEOUT_MS = 15000;
+const LOOKUP_TIMEOUT_MS = 15000;
 const MAX_RECONNECT_ATTEMPTS = 6;
 
-function buildUnreachableErrorMessage(configuredServerUrl: string): string {
+function buildUnreachableErrorMessage(serverOrigin: string): string {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return 'You appear to be offline. Reconnect to Wi-Fi or mobile data for online play, or play Pass Phone / VS Bot offline.';
   }
-  if (isNativeApkShell() && !configuredServerUrl) {
-    return 'This standalone APK was built without an online server URL (VITE_SERVER_URL). Play Pass Phone or VS Bot offline, or use a hosted build for online play.';
+  if (!serverOrigin && isNativeApkShell()) {
+    return 'No Hosted Server URL is configured in this APK yet. Set your hosted server URL in Settings or below to create or join rooms.';
   }
-  return 'Could not reach the Orbito game server. Check your internet connection or try again in a moment.';
+  if (isPrivateDevPreviewOrigin(serverOrigin)) {
+    return 'Could not reach the private preview server. Connect to your public hosted server URL so both you and your friend can join.';
+  }
+  return 'Could not reach the Orbito game server. Check your internet connection or hosted server URL and tap Retry.';
 }
 
-export function useOnlineRoom(): OnlineRoomHook {
+export function useOnlineRoom(options?: {
+  initialRoomCode?: string | null;
+}): OnlineRoomHook {
+  const initialRoomCode = options?.initialRoomCode ?? null;
+
+  const [activeServerOrigin, setActiveServerOrigin] = useState<string>(() =>
+    resolveActiveServerOrigin()
+  );
+  const [isCustomServer, setIsCustomServer] = useState<boolean>(() =>
+    Boolean(loadSavedServerUrl())
+  );
   const [connectionState, setConnectionState] =
     useState<OnlineRoomHook['connectionState']>('idle');
   const [connectingAction, setConnectingAction] =
@@ -57,16 +91,12 @@ export function useOnlineRoom(): OnlineRoomHook {
   const [isSearchingRandom, setIsSearchingRandom] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
+    resolveActiveServerOrigin()
+  );
 
-  const configuredServerUrl =
-    (import.meta.env.VITE_SERVER_URL as string | undefined)
-      ?.trim()
-      .replace(/\/+$/, '') || '';
-
-  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() => {
-    if (configuredServerUrl) return configuredServerUrl;
-    return typeof window !== 'undefined' ? window.location.origin : '';
-  });
+  const activeServerOriginRef = useRef<string>(activeServerOrigin);
+  activeServerOriginRef.current = activeServerOrigin;
 
   const wsRef = useRef<WebSocket | null>(null);
   const sessionTokenRef = useRef<string | null>(null);
@@ -76,38 +106,51 @@ export function useOnlineRoom(): OnlineRoomHook {
   const lastIntentRef = useRef<ClientToServerMessage | null>(null);
   const manualLeaveRef = useRef(false);
   const reconnectTimerRef = useRef<number | null>(null);
+  const connectArmTimerRef = useRef<number | null>(null);
   const connectTimerRef = useRef<number | null>(null);
   const noticeTimerRef = useRef<number | null>(null);
   const reconnectCountRef = useRef(0);
 
+  // Sync shareBaseUrl with activeServerOrigin and server /api/config
   useEffect(() => {
+    setShareBaseUrl(activeServerOrigin);
+    if (!activeServerOrigin) return;
+
     let cancelled = false;
-    fetch(`${configuredServerUrl}/api/config`)
+    fetch(`${activeServerOrigin}/api/config`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: { shareBaseUrl?: string | null } | null) => {
         if (cancelled || !data?.shareBaseUrl) return;
-        const origin = window.location.origin;
+        const serverProvided = data.shareBaseUrl.replace(/\/+$/, '');
+        // Never downgrade a public hosted server URL to a private dev preview link
         if (
-          configuredServerUrl ||
-          origin.includes('localhost') ||
-          origin.includes('127.0.0.1') ||
-          origin.startsWith('capacitor://') ||
-          origin.startsWith('file://')
+          !isPrivateDevPreviewOrigin(activeServerOrigin) &&
+          isPrivateDevPreviewOrigin(serverProvided)
         ) {
-          setShareBaseUrl(data.shareBaseUrl);
-        } else {
-          setShareBaseUrl(origin);
+          return;
+        }
+        // Always prefer non-preview server-configured share URL over localhost/preview/APK origin
+        if (
+          !isPrivateDevPreviewOrigin(serverProvided) ||
+          isPrivateDevPreviewOrigin(activeServerOrigin)
+        ) {
+          setShareBaseUrl(serverProvided);
         }
       })
       .catch(() => {
-        // Offline or standalone APK fallback keeps initial shareBaseUrl
+        // Keep activeServerOrigin fallback when offline or unreachable
       });
+
     return () => {
       cancelled = true;
     };
-  }, [configuredServerUrl]);
+  }, [activeServerOrigin]);
 
   const clearConnectTimer = useCallback(() => {
+    if (connectArmTimerRef.current !== null) {
+      window.clearTimeout(connectArmTimerRef.current);
+      connectArmTimerRef.current = null;
+    }
     if (connectTimerRef.current !== null) {
       window.clearTimeout(connectTimerRef.current);
       connectTimerRef.current = null;
@@ -127,6 +170,8 @@ export function useOnlineRoom(): OnlineRoomHook {
 
   const connectAndSend = useCallback(
     (initialMsg?: ClientToServerMessage, actionHint?: ConnectingAction) => {
+      const serverOrigin = activeServerOriginRef.current;
+
       if (initialMsg) {
         pendingMessagesRef.current.push(initialMsg);
         if (
@@ -143,16 +188,16 @@ export function useOnlineRoom(): OnlineRoomHook {
         setIsSearchingRandom(false);
         setConnectingAction(null);
         setConnectionState('error');
-        setError(buildUnreachableErrorMessage(configuredServerUrl));
+        setError(buildUnreachableErrorMessage(serverOrigin));
         return;
       }
 
-      if (isNativeApkShell() && !configuredServerUrl) {
+      if (!serverOrigin) {
         pendingMessagesRef.current = [];
         setIsSearchingRandom(false);
         setConnectingAction(null);
         setConnectionState('error');
-        setError(buildUnreachableErrorMessage(configuredServerUrl));
+        setError(buildUnreachableErrorMessage(serverOrigin));
         return;
       }
 
@@ -174,13 +219,7 @@ export function useOnlineRoom(): OnlineRoomHook {
       setConnectionState(isReconnect ? 'reconnecting' : 'connecting');
       setConnectingAction(actionHint ?? (isReconnect ? 'reconnect' : null));
 
-      let wsUrl: string;
-      if (configuredServerUrl) {
-        wsUrl = `${configuredServerUrl.replace(/^http/i, 'ws')}/ws`;
-      } else {
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        wsUrl = `${protocol}//${window.location.host}/ws`;
-      }
+      const wsUrl = `${serverOrigin.replace(/^http/i, 'ws')}/ws`;
 
       let ws: WebSocket;
       try {
@@ -190,7 +229,7 @@ export function useOnlineRoom(): OnlineRoomHook {
         setIsSearchingRandom(false);
         setConnectingAction(null);
         setConnectionState('error');
-        setError(buildUnreachableErrorMessage(configuredServerUrl));
+        setError(buildUnreachableErrorMessage(serverOrigin));
         return;
       }
       wsRef.current = ws;
@@ -199,26 +238,32 @@ export function useOnlineRoom(): OnlineRoomHook {
       let timedOut = false;
 
       clearConnectTimer();
-      connectTimerRef.current = window.setTimeout(() => {
-        connectTimerRef.current = null;
-        if (ws.readyState === WebSocket.CONNECTING) {
-          timedOut = true;
-          pendingMessagesRef.current = [];
-          setIsSearchingRandom(false);
-          setConnectingAction(null);
-          setConnectionState('error');
-          setError(
-            'Connection timed out while reaching the Orbito server. Check your internet signal and tap Retry.'
-          );
-          try {
-            ws.close();
-          } catch {
-            // ignore close error
+      connectArmTimerRef.current = window.setTimeout(() => {
+        connectArmTimerRef.current = null;
+        if (wsRef.current !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+        connectTimerRef.current = window.setTimeout(() => {
+          connectTimerRef.current = null;
+          if (wsRef.current !== ws) return;
+          if (ws.readyState === WebSocket.CONNECTING) {
+            timedOut = true;
+            pendingMessagesRef.current = [];
+            setIsSearchingRandom(false);
+            setConnectingAction(null);
+            setConnectionState('error');
+            setError(
+              'Connection timed out while reaching the hosted Orbito server. Check your internet signal or server URL and tap Retry.'
+            );
+            try {
+              ws.close();
+            } catch {
+              // ignore close error
+            }
           }
-        }
-      }, CONNECT_TIMEOUT_MS);
+        }, CONNECT_TIMEOUT_MS);
+      }, 0);
 
       ws.onopen = () => {
+        if (wsRef.current !== ws) return;
         didOpen = true;
         clearConnectTimer();
         reconnectCountRef.current = 0;
@@ -249,11 +294,18 @@ export function useOnlineRoom(): OnlineRoomHook {
       };
 
       ws.onmessage = (event) => {
+        if (wsRef.current !== ws) return;
         try {
           const data = JSON.parse(String(event.data)) as ServerToClientMessage;
           if (data.type === 'room:joined') {
             activeCodeRef.current = data.code;
             sessionTokenRef.current = data.sessionToken;
+            saveActiveRoomSession({
+              code: data.code,
+              sessionToken: data.sessionToken,
+              nickname: nicknameRef.current,
+              serverOrigin: activeServerOriginRef.current,
+            });
             setIsSearchingRandom(false);
             setConnectingAction(null);
             setMySeat(data.seat);
@@ -274,6 +326,16 @@ export function useOnlineRoom(): OnlineRoomHook {
             setIsSearchingRandom(false);
             setConnectingAction(null);
             setError(data.message);
+            if (
+              data.message.includes('not found') ||
+              data.message.includes('no longer exists')
+            ) {
+              activeCodeRef.current = null;
+              sessionTokenRef.current = null;
+              clearActiveRoomSession();
+              setRoom(null);
+              setMySeat(null);
+            }
           }
         } catch {
           setError('Received an unreadable response from the match server.');
@@ -281,20 +343,20 @@ export function useOnlineRoom(): OnlineRoomHook {
       };
 
       ws.onerror = () => {
+        if (wsRef.current !== ws) return;
         clearConnectTimer();
         if (!manualLeaveRef.current && !timedOut) {
           setIsSearchingRandom(false);
           setConnectingAction(null);
           setConnectionState('error');
-          setError(buildUnreachableErrorMessage(configuredServerUrl));
+          setError(buildUnreachableErrorMessage(activeServerOriginRef.current));
         }
       };
 
       ws.onclose = (ev) => {
+        if (wsRef.current !== ws) return;
         clearConnectTimer();
-        if (wsRef.current === ws) {
-          wsRef.current = null;
-        }
+        wsRef.current = null;
         if (manualLeaveRef.current || timedOut) {
           setIsSearchingRandom(false);
           setConnectingAction(null);
@@ -329,7 +391,7 @@ export function useOnlineRoom(): OnlineRoomHook {
           if (!didOpen || (ev.code !== 1000 && ev.code !== 1005)) {
             setConnectionState('error');
             setError(
-              (prev) => prev ?? buildUnreachableErrorMessage(configuredServerUrl)
+              (prev) => prev ?? buildUnreachableErrorMessage(activeServerOriginRef.current)
             );
           } else {
             setConnectionState('idle');
@@ -337,8 +399,154 @@ export function useOnlineRoom(): OnlineRoomHook {
         }
       };
     },
-    [showNotice, clearConnectTimer, configuredServerUrl]
+    [showNotice, clearConnectTimer]
   );
+
+  // Restore active room session from sessionStorage across accidental page refreshes
+  useEffect(() => {
+    const saved = loadActiveRoomSession(activeServerOrigin);
+    if (!saved) return;
+    if (initialRoomCode && initialRoomCode !== saved.code) return;
+    if (wsRef.current) return;
+    nicknameRef.current = saved.nickname;
+    activeCodeRef.current = saved.code;
+    sessionTokenRef.current = saved.sessionToken;
+    connectAndSend(
+      {
+        type: 'room:join',
+        code: saved.code,
+        nickname: saved.nickname,
+        sessionToken: saved.sessionToken,
+      },
+      'reconnect'
+    );
+  }, [activeServerOrigin, initialRoomCode, connectAndSend]);
+
+  const setCustomServerUrl = useCallback(
+    (rawUrl: string | null) => {
+      if (!rawUrl || !rawUrl.trim()) {
+        saveCustomServerUrl(null);
+        const nextOrigin = resolveActiveServerOrigin();
+        activeServerOriginRef.current = nextOrigin;
+        setActiveServerOrigin(nextOrigin);
+        setIsCustomServer(false);
+        setShareBaseUrl(nextOrigin);
+        setError(null);
+        if (wsRef.current) {
+          manualLeaveRef.current = true;
+          wsRef.current.close();
+          wsRef.current = null;
+        }
+        activeCodeRef.current = null;
+        sessionTokenRef.current = null;
+        clearActiveRoomSession();
+        setRoom(null);
+        setMySeat(null);
+        setConnectionState('idle');
+        return { ok: true, origin: nextOrigin };
+      }
+
+      const normalized = normalizeServerUrl(rawUrl);
+      if (normalized.error || !normalized.url) {
+        return {
+          ok: false,
+          origin: activeServerOriginRef.current,
+          error: normalized.error ?? 'Invalid server URL.',
+        };
+      }
+
+      const builtIn = getBuiltInServerUrl();
+      if (builtIn && normalized.url === builtIn) {
+        saveCustomServerUrl(null);
+        setIsCustomServer(false);
+      } else {
+        saveCustomServerUrl(normalized.url);
+        setIsCustomServer(true);
+      }
+
+      const nextOrigin = resolveActiveServerOrigin();
+      activeServerOriginRef.current = nextOrigin;
+      setActiveServerOrigin(nextOrigin);
+      setShareBaseUrl(nextOrigin);
+      setError(null);
+      if (wsRef.current) {
+        manualLeaveRef.current = true;
+        wsRef.current.close();
+        wsRef.current = null;
+      }
+      activeCodeRef.current = null;
+      sessionTokenRef.current = null;
+      clearActiveRoomSession();
+      setRoom(null);
+      setMySeat(null);
+      setConnectionState('idle');
+      return { ok: true, origin: nextOrigin };
+    },
+    []
+  );
+
+  const lookupRoom = useCallback(async (code: string): Promise<RoomLookupResponse> => {
+    const cleanCode = code.trim().toUpperCase();
+    const serverOrigin = activeServerOriginRef.current;
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        exists: false,
+        code: cleanCode,
+        reason: 'You appear to be offline. Reconnect to check this room.',
+      };
+    }
+
+    if (!serverOrigin) {
+      return {
+        exists: false,
+        code: cleanCode,
+        reason: buildUnreachableErrorMessage(serverOrigin),
+      };
+    }
+
+    const controller = new AbortController();
+    let timeoutId: number | null = null;
+    const armTimerId = window.setTimeout(() => {
+      timeoutId = window.setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
+    }, 0);
+
+    try {
+      const res = await fetch(`${serverOrigin}/api/rooms/${encodeURIComponent(cleanCode)}`, {
+        signal: controller.signal,
+      });
+      window.clearTimeout(armTimerId);
+      if (timeoutId !== null) {
+        window.clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      if (!res.ok) {
+        return {
+          exists: false,
+          code: cleanCode,
+          reason: `Server returned status ${res.status} while checking room ${cleanCode}.`,
+        };
+      }
+      const data = (await res.json()) as RoomLookupResponse;
+      return data;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return {
+          exists: false,
+          code: cleanCode,
+          reason: `Timed out checking room ${cleanCode}. Tap Retry or Join directly below.`,
+        };
+      }
+      return {
+        exists: false,
+        code: cleanCode,
+        reason: buildUnreachableErrorMessage(serverOrigin),
+      };
+    } finally {
+      window.clearTimeout(armTimerId);
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+    }
+  }, []);
 
   const createRoom = useCallback(
     (nickname: string) => {
@@ -346,6 +554,7 @@ export function useOnlineRoom(): OnlineRoomHook {
       nicknameRef.current = cleanName;
       activeCodeRef.current = null;
       sessionTokenRef.current = null;
+      clearActiveRoomSession();
       reconnectCountRef.current = 0;
       setReconnectAttempt(0);
       setIsSearchingRandom(false);
@@ -364,15 +573,21 @@ export function useOnlineRoom(): OnlineRoomHook {
       setReconnectAttempt(0);
       setIsSearchingRandom(false);
       setError(null);
+
+      const saved = loadActiveRoomSession(activeServerOriginRef.current);
+      const tokenForRoom =
+        activeCodeRef.current === cleanCode
+          ? sessionTokenRef.current ?? undefined
+          : saved?.code === cleanCode
+            ? saved.sessionToken
+            : undefined;
+
       connectAndSend(
         {
           type: 'room:join',
           code: cleanCode,
           nickname: cleanName,
-          sessionToken:
-            activeCodeRef.current === cleanCode
-              ? sessionTokenRef.current ?? undefined
-              : undefined,
+          sessionToken: tokenForRoom,
         },
         'join'
       );
@@ -386,6 +601,7 @@ export function useOnlineRoom(): OnlineRoomHook {
       nicknameRef.current = cleanName;
       activeCodeRef.current = null;
       sessionTokenRef.current = null;
+      clearActiveRoomSession();
       reconnectCountRef.current = 0;
       setReconnectAttempt(0);
       setRoom(null);
@@ -471,6 +687,7 @@ export function useOnlineRoom(): OnlineRoomHook {
     wsRef.current = null;
     activeCodeRef.current = null;
     sessionTokenRef.current = null;
+    clearActiveRoomSession();
     pendingMessagesRef.current = [];
     lastIntentRef.current = null;
     setRoom(null);
@@ -486,32 +703,68 @@ export function useOnlineRoom(): OnlineRoomHook {
       clearConnectTimer();
       if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
       if (noticeTimerRef.current !== null) window.clearTimeout(noticeTimerRef.current);
-      wsRef.current?.close();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      ws?.close();
+      pendingMessagesRef.current = [];
     };
   }, [clearConnectTimer]);
 
-  return {
-    connectionState,
-    connectingAction,
-    reconnectAttempt,
-    room,
-    mySeat,
-    isSearchingRandom,
-    error,
-    notice,
-    shareBaseUrl,
-    createRoom,
-    joinRoom,
-    joinRandomMatch,
-    cancelRandomMatch,
-    retryConnection,
-    sendAction,
-    sendOrbit,
-    requestRematch,
-    leaveRoom,
-    clearError: () => {
-      setError(null);
-      setConnectionState((prev) => (prev === 'error' ? 'idle' : prev));
-    },
-  };
+  const clearError = useCallback(() => {
+    setError(null);
+    setConnectionState((prev) => (prev === 'error' ? 'idle' : prev));
+  }, []);
+
+  return useMemo(
+    () => ({
+      connectionState,
+      connectingAction,
+      reconnectAttempt,
+      room,
+      mySeat,
+      isSearchingRandom,
+      error,
+      notice,
+      shareBaseUrl,
+      activeServerOrigin,
+      isCustomServer,
+      setCustomServerUrl,
+      lookupRoom,
+      createRoom,
+      joinRoom,
+      joinRandomMatch,
+      cancelRandomMatch,
+      retryConnection,
+      sendAction,
+      sendOrbit,
+      requestRematch,
+      leaveRoom,
+      clearError,
+    }),
+    [
+      connectionState,
+      connectingAction,
+      reconnectAttempt,
+      room,
+      mySeat,
+      isSearchingRandom,
+      error,
+      notice,
+      shareBaseUrl,
+      activeServerOrigin,
+      isCustomServer,
+      setCustomServerUrl,
+      lookupRoom,
+      createRoom,
+      joinRoom,
+      joinRandomMatch,
+      cancelRandomMatch,
+      retryConnection,
+      sendAction,
+      sendOrbit,
+      requestRematch,
+      leaveRoom,
+      clearError,
+    ]
+  );
 }
