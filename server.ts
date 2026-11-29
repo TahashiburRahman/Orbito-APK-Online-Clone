@@ -23,7 +23,7 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_REGEX = /^[A-Z2-9]{6}$/;
 const ROOM_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
@@ -712,13 +712,15 @@ async function startServer() {
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Orbito 3D server listening on http://0.0.0.0:${PORT}`);
+    console.log(
+      `Orbito 3D server ready at http://localhost:${PORT} (bound to 0.0.0.0:${PORT})`
+    );
   });
 }
 

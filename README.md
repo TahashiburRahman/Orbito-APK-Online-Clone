@@ -113,6 +113,7 @@ npm install
 
 # Run full-stack dev server (Express + WebSocket + Vite middleware on port 3000)
 npm run dev
+# Then open http://localhost:3000 in your browser (do not use http://0.0.0.0:3000)
 
 # Type-check with TypeScript
 npm run lint
@@ -121,8 +122,13 @@ npm run lint
 npm run build
 
 # Run production server (serves dist/ + /api/* + /ws on port 3000)
+# macOS / Linux:
 NODE_ENV=production npm start
+# Windows PowerShell:
+# $env:NODE_ENV="production"; npm start
 ```
+
+> **Local Browser URL**: `server.ts` binds to `0.0.0.0:3000` for LAN/container reachability, so always open **`http://localhost:3000`** in your browser (`0.0.0.0` is a bind address, not a valid browser URL on Windows). Verify the API health endpoint at `http://localhost:3000/api/health`.
 
 ### Environment Variables (`.env.example`)
 
