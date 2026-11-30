@@ -112,13 +112,6 @@ jobs:
       - name: Sync assets to Capacitor Android project
         run: npx cap sync android
 
-      - name: Cache Auto Debug Keystore (keeps SHA-1 consistent across builds)
-        if: ${{ inputs.build_type == 'debug' || secrets.ANDROID_KEYSTORE_BASE64 == '' }}
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: orbito3d-debug-keystore-v1
-
       - name: Prepare Release Keystore (Optional — zero secrets needed for installable debug APK)
         id: keystore
         run: |
@@ -138,6 +131,13 @@ jobs:
             echo "::notice::No release keystore secrets configured — building an installable debug-signed Orbito-3D.apk automatically."
             echo "signed_release=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Cache Auto Debug Keystore (keeps SHA-1 consistent across builds)
+        if: steps.keystore.outputs.signed_release != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: orbito3d-debug-keystore-v1
 
       - name: Build Android APK with Gradle
         working-directory: android
