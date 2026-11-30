@@ -1137,11 +1137,7 @@ export default function App() {
           setShowSettings(false);
           showToast('Thanks for playing Orbito 3D!');
         }}
-        activeServerOrigin={online.activeServerOrigin}
-        isCustomServer={online.isCustomServer}
-        onSetHostedServerUrl={online.setCustomServerUrl}
         backendMode={online.backendMode}
-        onSetBackendMode={online.setBackendMode}
         firebaseAvailable={online.firebaseAvailable}
         firebaseUser={online.firebaseUser}
         onSignInGoogle={online.signInWithGoogle}

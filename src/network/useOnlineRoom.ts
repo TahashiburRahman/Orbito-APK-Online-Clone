@@ -11,18 +11,13 @@ import type { PlayerColor } from '../game/types.ts';
 import { isNativeApkShell } from '../utils/runtimeEnv.ts';
 import {
   clearActiveRoomSession,
-  getBuiltInServerUrl,
   isPrivateDevPreviewOrigin,
   isShareablePublicOrigin,
   loadActiveRoomSession,
-  loadSavedServerUrl,
-  normalizeServerUrl,
   type OnlineBackendMode,
   resolveActiveServerOrigin,
   resolveDefaultBackendMode,
   saveActiveRoomSession,
-  saveBackendMode,
-  saveCustomServerUrl,
 } from '../utils/serverConfig.ts';
 import {
   firebaseCancelMatchmaking,
@@ -48,7 +43,6 @@ export type ConnectingAction = 'create' | 'join' | 'random' | 'reconnect' | null
 
 export interface OnlineRoomHook {
   backendMode: OnlineBackendMode;
-  setBackendMode: (mode: OnlineBackendMode) => void;
   firebaseAvailable: boolean;
   firebaseUser: FirebaseAuthUserSummary | null;
   authLoading: boolean;
@@ -66,12 +60,6 @@ export interface OnlineRoomHook {
   canSharePublicInvite: boolean;
   apkDownloadUrl: string | null;
   activeServerOrigin: string;
-  isCustomServer: boolean;
-  setCustomServerUrl: (rawUrl: string | null) => {
-    ok: boolean;
-    origin: string;
-    error?: string;
-  };
   lookupRoom: (code: string) => Promise<RoomLookupResponse>;
   createRoom: (nickname: string) => void;
   joinRoom: (code: string, nickname: string) => void;
@@ -98,13 +86,10 @@ function buildUnreachableErrorMessage(serverOrigin: string): string {
   if (typeof navigator !== 'undefined' && !navigator.onLine) {
     return 'You appear to be offline. Reconnect to Wi-Fi or mobile data for online play, or play Pass Phone / VS Bot offline.';
   }
-  if (!serverOrigin && isNativeApkShell()) {
-    return 'No Hosted Server URL is configured in this APK yet. Set your hosted server URL in Settings or below to create or join rooms.';
-  }
   if (isPrivateDevPreviewOrigin(serverOrigin)) {
-    return 'Could not reach the private preview server. Connect to your public hosted server URL so both you and your friend can join.';
+    return 'Could not reach the multiplayer server from this preview link. Open the published app URL or check your connection.';
   }
-  return 'Could not reach the Orbito game server. Check your internet connection or hosted server URL and tap Retry.';
+  return 'Could not reach the Orbito match server. Check your internet connection and tap Retry.';
 }
 
 export function useOnlineRoom(options?: {
@@ -112,19 +97,12 @@ export function useOnlineRoom(options?: {
 }): OnlineRoomHook {
   const initialRoomCode = options?.initialRoomCode ?? null;
 
-  const [backendMode, setBackendModeState] = useState<OnlineBackendMode>(() =>
-    resolveDefaultBackendMode()
-  );
+  const backendMode: OnlineBackendMode = resolveDefaultBackendMode();
+  const activeServerOrigin = resolveActiveServerOrigin();
   const [firebaseUser, setFirebaseUser] =
     useState<FirebaseAuthUserSummary | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(isFirebaseConfigured);
 
-  const [activeServerOrigin, setActiveServerOrigin] = useState<string>(() =>
-    resolveActiveServerOrigin()
-  );
-  const [isCustomServer, setIsCustomServer] = useState<boolean>(() =>
-    Boolean(loadSavedServerUrl())
-  );
   const [connectionState, setConnectionState] =
     useState<OnlineRoomHook['connectionState']>('idle');
   const [connectingAction, setConnectingAction] =
@@ -816,75 +794,6 @@ export function useOnlineRoom(options?: {
     setConnectionState('idle');
   }, [clearConnectTimer, clearFirebaseSubscriptions, clearHeartbeatTimers]);
 
-  const setBackendMode = useCallback(
-    (nextMode: OnlineBackendMode) => {
-      const target: OnlineBackendMode =
-        nextMode === 'firebase' && !isFirebaseConfigured ? 'server' : nextMode;
-      if (target === backendModeRef.current) return;
-      if (backendModeRef.current === 'firebase') {
-        if (activeCodeRef.current) {
-          void firebaseLeaveRoom(activeCodeRef.current);
-        }
-        void firebaseCancelMatchmaking();
-      } else if (wsRef.current?.readyState === WebSocket.OPEN && activeCodeRef.current) {
-        wsRef.current.send(
-          JSON.stringify({ type: 'room:leave', code: activeCodeRef.current })
-        );
-      }
-      resetAllConnections();
-      saveBackendMode(target);
-      backendModeRef.current = target;
-      setBackendModeState(target);
-    },
-    [resetAllConnections]
-  );
-
-  const setCustomServerUrl = useCallback(
-    (rawUrl: string | null) => {
-      if (!rawUrl || !rawUrl.trim()) {
-        saveCustomServerUrl(null);
-        const nextOrigin = resolveActiveServerOrigin();
-        activeServerOriginRef.current = nextOrigin;
-        setActiveServerOrigin(nextOrigin);
-        setIsCustomServer(false);
-        if (backendModeRef.current === 'server') {
-          setShareBaseUrl(nextOrigin);
-        }
-        resetAllConnections();
-        return { ok: true, origin: nextOrigin };
-      }
-
-      const normalized = normalizeServerUrl(rawUrl);
-      if (normalized.error || !normalized.url) {
-        return {
-          ok: false,
-          origin: activeServerOriginRef.current,
-          error: normalized.error ?? 'Invalid server URL.',
-        };
-      }
-
-      const builtIn = getBuiltInServerUrl();
-      if (builtIn && normalized.url === builtIn) {
-        saveCustomServerUrl(null);
-        setIsCustomServer(false);
-      } else {
-        saveCustomServerUrl(normalized.url);
-        setIsCustomServer(true);
-      }
-
-      const nextOrigin = resolveActiveServerOrigin();
-      activeServerOriginRef.current = nextOrigin;
-      setActiveServerOrigin(nextOrigin);
-      setShareBaseUrl(nextOrigin);
-      resetAllConnections();
-      saveBackendMode('server');
-      backendModeRef.current = 'server';
-      setBackendModeState('server');
-      return { ok: true, origin: nextOrigin };
-    },
-    [resetAllConnections]
-  );
-
   const lookupRoom = useCallback(async (code: string): Promise<RoomLookupResponse> => {
     const cleanCode = code.trim().toUpperCase();
     if (backendModeRef.current === 'firebase') {
@@ -1338,7 +1247,6 @@ export function useOnlineRoom(options?: {
   return useMemo(
     () => ({
       backendMode,
-      setBackendMode,
       firebaseAvailable: isFirebaseConfigured,
       firebaseUser,
       authLoading,
@@ -1356,8 +1264,6 @@ export function useOnlineRoom(options?: {
       canSharePublicInvite,
       apkDownloadUrl,
       activeServerOrigin,
-      isCustomServer,
-      setCustomServerUrl,
       lookupRoom,
       createRoom,
       joinRoom,
@@ -1373,7 +1279,6 @@ export function useOnlineRoom(options?: {
     }),
     [
       backendMode,
-      setBackendMode,
       firebaseUser,
       authLoading,
       signInWithGoogle,
@@ -1390,8 +1295,6 @@ export function useOnlineRoom(options?: {
       canSharePublicInvite,
       apkDownloadUrl,
       activeServerOrigin,
-      isCustomServer,
-      setCustomServerUrl,
       lookupRoom,
       createRoom,
       joinRoom,

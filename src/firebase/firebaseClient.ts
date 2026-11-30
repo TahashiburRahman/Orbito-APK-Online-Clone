@@ -139,8 +139,7 @@ export function formatFirebaseError(
       : '';
 
   if (/quota exceeded/i.test(raw) || code === 'resource-exhausted') {
-    const upgradeUrl = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/firestore/databases/${firebaseConfig.firestoreDatabaseId}/data?openUpgradeDialog=true`;
-    return `Firebase free-tier daily quota reached. It resets tomorrow, or upgrade your Firestore Spark plan (${upgradeUrl}) or switch to a Dedicated Server in Settings.`;
+    return 'Free cloud server daily quota reached. It resets tomorrow — please try again later.';
   }
 
   if (code === 'auth/popup-closed-by-user' || /popup-closed-by-user/i.test(raw)) {
@@ -148,14 +147,14 @@ export function formatFirebaseError(
   }
 
   if (code === 'auth/popup-blocked' || /popup-blocked/i.test(raw)) {
-    return 'Sign-in popup was blocked by your browser or WebView. Allow popups or switch to a Dedicated Node Server in Settings.';
+    return 'Sign-in popup was blocked by your browser or device. Allow popups in site settings and tap Retry.';
   }
 
   if (
     code === 'auth/unauthorized-domain' ||
     /unauthorized-domain/i.test(raw)
   ) {
-    return 'This domain is not authorized for Firebase Google Sign-In yet. Open the official App URL or switch to Dedicated Server in Settings.';
+    return 'This app domain is not authorized for Google Sign-In yet. Open the published app URL and try again.';
   }
 
   if (

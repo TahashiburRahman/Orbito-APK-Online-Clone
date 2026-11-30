@@ -10,7 +10,7 @@ ENV VITE_SERVER_URL=${VITE_SERVER_URL}
 COPY package.json ./
 RUN npm install --no-audit --no-fund
 
-COPY tsconfig.json vite.config.ts index.html ./
+COPY tsconfig.json vite.config.ts index.html firebase-applet-config.json ./
 COPY public ./public
 COPY src ./src
 COPY server.ts ./

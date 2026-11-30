@@ -584,7 +584,7 @@ export class OrbitoSceneController {
     ctx.fillStyle = 'rgba(255, 245, 230, 0.34)';
     ctx.save();
     ctx.translate(ax, ay);
-    ctx.rotate(endA - Math.PI * 0.5);
+    ctx.rotate(endA);
     ctx.beginPath();
     ctx.moveTo(0, -14);
     ctx.lineTo(13, 9);
@@ -1343,9 +1343,10 @@ export class OrbitoSceneController {
   }
 
   private applyFlapPose(f: HingeFlapState): void {
-    // Tilts cup end downward smoothly when depressed by marble weight or button linkage
-    f.pivot.rotation.z = (1 - f.currentLift) * 0.14;
-    f.pivot.position.y = -(1 - f.currentLift) * 0.025;
+    // Tilts cup end downward smoothly within the recessed pocket without clipping below the track floor
+    const depression = 1 - f.currentLift;
+    f.pivot.rotation.z = depression * 0.075;
+    f.pivot.position.y = -depression * 0.003;
   }
 
   private clearConfettiTimer(): void {
@@ -1522,6 +1523,8 @@ export class OrbitoSceneController {
       m.fromPos.copy(CELL_POSITIONS[m.cellIndex]);
       m.cellIndex = nextCell;
       m.toPos.copy(CELL_POSITIONS[nextCell]);
+      m.group.position.copy(m.fromPos);
+      m.sphere.scale.set(1, 1, 1);
       m.prevWorldPos.copy(m.fromPos);
       m.animType = 'orbit';
       m.animElapsed = 0;
@@ -1746,7 +1749,7 @@ export class OrbitoSceneController {
     }
 
     // 1. Title idle orbit demo (counterclockwise along both outer and inner square tracks)
-    if (this.wasTitleMode) {
+    if (this.wasTitleMode && this.orbitAnimElapsed < 0) {
       this.titleTimer += dt;
       if (this.titleTimer >= 2.2) {
         this.titleTimer = 0;
@@ -1820,9 +1823,26 @@ export class OrbitoSceneController {
         for (const f of this.flapStates) {
           f.targetLift = 0;
         }
-      } else if (t <= 0.5) {
-        this.buttonPressOffset = -0.115;
-        const moveT = easeInOutCubic((t - 0.1) / 0.4);
+        for (const m of this.marbles) {
+          if (m.animType === 'orbit') {
+            m.group.position.copy(m.fromPos);
+            m.prevWorldPos.copy(m.fromPos);
+          }
+        }
+      } else {
+        if (t <= 0.5) {
+          this.buttonPressOffset = -0.115;
+        } else {
+          const p4 = easeOutCubic((t - 0.5) / 0.1);
+          this.buttonPressOffset = -0.115 * (1 - p4);
+          for (let i = 0; i < 16; i++) {
+            const f = this.flapStates[i];
+            if (f) f.targetLift = this.occupiedSlots[i] ? 0 : 1;
+          }
+        }
+
+        const moveProgress = THREE.MathUtils.clamp((t - 0.1) / 0.4, 0, 1);
+        const moveT = easeInOutCubic(moveProgress);
         for (const m of this.marbles) {
           if (m.animType !== 'orbit') continue;
           m.group.position.lerpVectors(m.fromPos, m.toPos, moveT);
@@ -1837,13 +1857,12 @@ export class OrbitoSceneController {
             m.sphere.quaternion.premultiply(_deltaQuat);
           }
           m.prevWorldPos.copy(m.group.position);
-        }
-      } else {
-        const p4 = easeOutCubic((t - 0.5) / 0.1);
-        this.buttonPressOffset = -0.115 * (1 - p4);
-        for (let i = 0; i < 16; i++) {
-          const f = this.flapStates[i];
-          if (f) f.targetLift = this.occupiedSlots[i] ? 0 : 1;
+
+          if (moveProgress >= 1) {
+            m.animType = 'none';
+            m.group.position.copy(m.toPos);
+            m.prevWorldPos.copy(m.toPos);
+          }
         }
       }
 
@@ -1854,6 +1873,7 @@ export class OrbitoSceneController {
           if (m.animType === 'orbit') {
             m.animType = 'none';
             m.group.position.copy(m.toPos);
+            m.prevWorldPos.copy(m.toPos);
           }
         }
       }
@@ -1861,14 +1881,19 @@ export class OrbitoSceneController {
 
     this.centralButtonGroup.position.y = this.buttonPressOffset;
 
-    // 3. Teardrop hinged flaps spring physics
+    // 3. Teardrop hinged flaps spring physics (sub-stepped for unconditional stability across all FPS / SoftwareGL)
     const flapStiffness = 1400;
     const flapDamping = 42;
+    const flapSubSteps = Math.max(1, Math.ceil(dt / 0.004));
+    const flapSubDt = dt / flapSubSteps;
     for (let i = 0; i < this.flapStates.length; i++) {
       const f = this.flapStates[i];
-      const force = -flapStiffness * (f.currentLift - f.targetLift);
-      f.velLift += (force - flapDamping * f.velLift) * dt;
-      f.currentLift += f.velLift * dt;
+      for (let s = 0; s < flapSubSteps; s++) {
+        const force = -flapStiffness * (f.currentLift - f.targetLift);
+        f.velLift += (force - flapDamping * f.velLift) * flapSubDt;
+        f.currentLift += f.velLift * flapSubDt;
+      }
+      f.currentLift = THREE.MathUtils.clamp(f.currentLift, -0.15, 1.15);
       this.applyFlapPose(f);
     }
 

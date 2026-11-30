@@ -305,15 +305,11 @@ export const GameHud: React.FC<GameHudProps> = ({
       backendMode === 'firebase' && isPrivateDevPreviewOrigin(shareBaseUrl)
         ? deriveSharedPreviewOrigin(shareBaseUrl) || shareBaseUrl
         : shareBaseUrl;
-    if (!isShareablePublicOrigin(resolvedBase)) {
-      onToast?.(
-        `Set a public Hosted Server URL in Settings before sharing links. Code: ${onlineRoom.code}`
-      );
-      return;
-    }
-    const url = buildInviteLink(resolvedBase, onlineRoom.code, backendMode);
+    const textToCopy = isShareablePublicOrigin(resolvedBase)
+      ? buildInviteLink(resolvedBase, onlineRoom.code, backendMode)
+      : onlineRoom.code;
     try {
-      await navigator.clipboard.writeText(url);
+      await navigator.clipboard.writeText(textToCopy);
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1800);
     } catch {

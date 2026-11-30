@@ -77,16 +77,15 @@ Orbito 3D includes a complete **Firebase Firestore + Google Authentication** mul
 
 ### How Firebase Pitch Multiplayer Works
 
-1. **Web Default (`Firebase Mini`)**: On Web/PWA builds, Orbito 3D defaults to **Firebase Mini Server** (configurable anytime in **Settings → Online Server**).
+1. **Zero Player Setup (Web & APK)**: Both Web/PWA and `Orbito-3D.apk` automatically connect to the free **Firebase Mini Server** out of the box when no personal server URL is configured in code/env — players never have to paste a server link.
 2. **Google Sign-In (`signInWithPopup`)**: When clicking **Create Room**, **Join Room**, **VS Online**, or opening a room invite link, players sign in with Google once.
-3. **Shareable Pitch Links**: Creating a room writes `/rooms/{CODE}` in Cloud Firestore and generates a shareable `https://<your-app-origin>/?room=CODE` link (automatically using the public Shared App URL if hosted from a private preview). Both players share the same Cloud Firestore project in real time.
+3. **Shareable Pitch Invites**: Creating a room writes `/rooms/{CODE}` in Cloud Firestore and lets you share on WhatsApp, copy the invite link (on Web), or share the 6-character Room Code (on APK & Web). Both players share the same Cloud Firestore project in real time.
 4. **Matchmaking & Room Lifecycle**:
    - **VS Online** pairs two players via an atomic Firestore transaction across `/matchmaking/{uid}` and `/rooms/{CODE}`.
    - **Every Turn & Orbit** uses `runTransaction` + `src/game/rules.ts` + Firestore rules validating active turn player UID and `actionSeq + 1`.
    - **Rematch** swaps White/Black seats atomically once both players tap Rematch.
 5. **Quota & Scale (Spark Free Tier)**:
-   - Firestore Spark free tier covers demo/pitch traffic comfortably for 10+ players. If a daily Spark limit is ever reached, the UI shows an explicit explanation and upgrade link, or you can immediately flip **Settings → Online Server → Dedicated Server**.
-   - *(Note for Android APK)*: Because Android WebViews block browser Google Sign-In popups by default, keep **Dedicated Server (`server.ts`)** as the default for standalone `Orbito-3D.apk` builds or deploy `server.ts` on Cloud Run once your company approves server hosting!
+   - Firestore Spark free tier covers demo/pitch traffic comfortably for 10+ concurrent players with zero VM cost.
 
 ### Setting Up or Modifying Firebase Rules Yourself
 
@@ -108,14 +107,16 @@ firebase deploy --only firestore:rules
 
 *(Ensure **Google** sign-in provider is enabled in Firebase Console → Authentication → Sign-in method, and your Web domain is added under **Authorized domains**.)*
 
-### Switching to a Dedicated Company Server Later
+### Switching to Your Personal / Company Server Later
 
-When your boss approves dedicated infrastructure, zero code rewrite is required:
+When you deploy your own `server.ts` backend (Cloud Run, Fly.io, Railway, or a VPS), no UI or rewrite is needed — configure it in code or at build time:
 
-1. Deploy `server.ts` (Dockerfile included) to Cloud Run, Fly.io, Railway, or a company VPS.
+1. Deploy `server.ts` (`Dockerfile` included).
 2. Either:
-   - Tap **Settings → Online Server → Dedicated Server** inside the app and enter `https://your-company-server.com`, **or**
-   - Build Web / `Orbito-3D.apk` with `VITE_SERVER_URL=https://your-company-server.com`.
+   - Set `export const PERSONAL_SERVER_URL = 'https://your-server.com';` in **`src/utils/serverConfig.ts`**, **or**
+   - Build Web / `Orbito-3D.apk` with `VITE_SERVER_URL=https://your-server.com`.
+
+As soon as `PERSONAL_SERVER_URL` or `VITE_SERVER_URL` is non-empty, both Web and APK automatically switch from Firebase to your `server.ts` WebSocket server.
 
 ---
 

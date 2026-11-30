@@ -89,7 +89,7 @@ jobs:
             SERVER_URL="${{ secrets.VITE_SERVER_URL }}"
           fi
           if [ -z "$SERVER_URL" ]; then
-            echo "::notice::No VITE_SERVER_URL set — APK will work offline (Pass Phone & VS Bot) and players can connect any server URL in Settings."
+            echo "::notice::No VITE_SERVER_URL set — APK automatically uses the free Firebase Mini Server for online play alongside offline Pass Phone & VS Bot."
           fi
 
           APP_LINK_HOST="${{ inputs.app_link_host }}"
