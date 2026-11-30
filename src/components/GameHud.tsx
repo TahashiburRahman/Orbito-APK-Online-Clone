@@ -30,8 +30,7 @@ import { MARBLE_SKINS, type MarbleSkinId } from '../three/marbleSkins.ts';
 import type { CameraPreset } from '../three/OrbitoScene.ts';
 import {
   buildInviteLink,
-  deriveSharedPreviewOrigin,
-  isPrivateDevPreviewOrigin,
+  buildWhatsAppInviteMessage,
   isShareablePublicOrigin,
   type OnlineBackendMode,
 } from '../utils/serverConfig.ts';
@@ -301,13 +300,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   const handleCopyInvite = async () => {
     if (!onlineRoom) return;
     onTapFeedback();
-    const resolvedBase =
-      backendMode === 'firebase' && isPrivateDevPreviewOrigin(shareBaseUrl)
-        ? deriveSharedPreviewOrigin(shareBaseUrl) || shareBaseUrl
-        : shareBaseUrl;
-    const textToCopy = isShareablePublicOrigin(resolvedBase)
-      ? buildInviteLink(resolvedBase, onlineRoom.code, backendMode)
-      : onlineRoom.code;
+    const inviteUrl = isShareablePublicOrigin(shareBaseUrl)
+      ? buildInviteLink(shareBaseUrl, onlineRoom.code, backendMode)
+      : '';
+    const textToCopy = buildWhatsAppInviteMessage(onlineRoom.code, inviteUrl);
     try {
       await navigator.clipboard.writeText(textToCopy);
       setCopiedLink(true);

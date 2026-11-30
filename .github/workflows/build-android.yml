@@ -106,10 +106,18 @@ jobs:
       - name: Build production web assets into dist/
         env:
           VITE_SERVER_URL: ${{ steps.config.outputs.server_url }}
+          VITE_PUBLIC_WEB_URL: ${{ inputs.app_link_host != '' && format('https://{0}', inputs.app_link_host) || '' }}
         run: npm run build
 
       - name: Sync assets to Capacitor Android project
         run: npx cap sync android
+
+      - name: Cache Auto Debug Keystore (keeps SHA-1 consistent across builds)
+        if: ${{ inputs.build_type == 'debug' || secrets.ANDROID_KEYSTORE_BASE64 == '' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: orbito3d-debug-keystore-v1
 
       - name: Prepare Release Keystore (Optional — zero secrets needed for installable debug APK)
         id: keystore
@@ -153,13 +161,24 @@ jobs:
       - name: Verify APK Signature and Output
         run: |
           APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          CERT_INFO=""
           if [ -n "$APKSIGNER" ]; then
-            "$APKSIGNER" verify --print-certs "${{ github.workspace }}/Orbito-3D.apk"
+            CERT_INFO=$("$APKSIGNER" verify --print-certs "${{ github.workspace }}/Orbito-3D.apk" || true)
+            echo "$CERT_INFO"
           fi
+          SHA1_HEX=$(echo "$CERT_INFO" | sed -n 's/.*certificate SHA-1 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]' | sed 's/\(..\)/\1:/g;s/:$//')
+          SHA256_HEX=$(echo "$CERT_INFO" | sed -n 's/.*certificate SHA-256 digest: \([0-9a-fA-F]*\).*/\1/p' | head -n 1 | tr '[:lower:]' '[:upper:]' | sed 's/\(..\)/\1:/g;s/:$//')
           ls -lh "${{ github.workspace }}/Orbito-3D.apk"
           echo "### Orbito-3D.apk Ready" >> "$GITHUB_STEP_SUMMARY"
           echo "- Download the **Orbito-3D-APK** artifact from this workflow run." >> "$GITHUB_STEP_SUMMARY"
           echo "- Signing mode: $([ "${{ steps.keystore.outputs.signed_release }}" = "true" ] && echo "Release Keystore" || echo "Auto Debug Keystore (zero secrets required)")" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$SHA1_HEX" ]; then
+            echo "- Android Package: \`com.orbito3d.app\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "- APK SHA-1 (for Firebase Android Google Sign-In): \`$SHA1_HEX\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -n "$SHA256_HEX" ]; then
+            echo "- APK SHA-256: \`$SHA256_HEX\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload Orbito-3D.apk Artifact
         uses: actions/upload-artifact@v4

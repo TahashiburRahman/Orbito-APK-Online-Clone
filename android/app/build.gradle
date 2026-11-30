@@ -1,3 +1,5 @@
+import groovy.json.JsonSlurper
+
 apply plugin: 'com.android.application'
 
 def resolvedAppLinkHost = System.getenv("APP_LINK_HOST") ?: (project.findProperty("APP_LINK_HOST") ?: "orbito3d.example.com")
@@ -6,6 +8,9 @@ def keystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: project.fin
 def keyAliasName = System.getenv("ANDROID_KEY_ALIAS") ?: project.findProperty("ANDROID_KEY_ALIAS")
 def keyPasswordValue = System.getenv("ANDROID_KEY_PASSWORD") ?: project.findProperty("ANDROID_KEY_PASSWORD")
 def hasReleaseSigning = keystorePath && file(keystorePath).exists() && keystorePassword && keyAliasName && keyPasswordValue
+def servicesJSONFile = file('google-services.json')
+def hasGoogleServicesJson = servicesJSONFile.exists() && servicesJSONFile.text.trim().length() > 0
+def appletFirebaseConfigFile = file('../../firebase-applet-config.json')
 
 android {
     namespace = "com.orbito3d.app"
@@ -17,6 +22,28 @@ android {
         versionCode 1
         versionName "1.0.0"
         manifestPlaceholders = [appLinkHost: resolvedAppLinkHost]
+        if (!hasGoogleServicesJson && appletFirebaseConfigFile.exists()) {
+            def fb = new JsonSlurper().parse(appletFirebaseConfigFile)
+            if (fb?.oAuthClientId) {
+                resValue "string", "default_web_client_id", fb.oAuthClientId.toString()
+            }
+            if (fb?.appId) {
+                resValue "string", "google_app_id", fb.appId.toString()
+            }
+            if (fb?.apiKey) {
+                resValue "string", "google_api_key", fb.apiKey.toString()
+                resValue "string", "google_crash_reporting_api_key", fb.apiKey.toString()
+            }
+            if (fb?.projectId) {
+                resValue "string", "project_id", fb.projectId.toString()
+            }
+            if (fb?.messagingSenderId) {
+                resValue "string", "gcm_defaultSenderId", fb.messagingSenderId.toString()
+            }
+            if (fb?.storageBucket) {
+                resValue "string", "google_storage_bucket", fb.storageBucket.toString()
+            }
+        }
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
@@ -72,11 +99,8 @@ dependencies {
 
 apply from: 'capacitor.build.gradle'
 
-try {
-    def servicesJSON = file('google-services.json')
-    if (servicesJSON.text) {
-        apply plugin: 'com.google.gms.google-services'
-    }
-} catch (Exception e) {
-    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+if (hasGoogleServicesJson) {
+    apply plugin: 'com.google.gms.google-services'
+} else {
+    logger.info("google-services.json not found — using firebase-applet-config.json fallback resources")
 }

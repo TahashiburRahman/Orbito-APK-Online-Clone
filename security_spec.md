@@ -2,7 +2,7 @@
 
 ## 1. Data Invariants
 1. Default-deny catch-all (`/{document=**}`) rejects every unauthenticated or unlisted operation.
-2. Only Google-authenticated users with `request.auth.token.email_verified == true` may read or write `/rooms/{roomCode}` or `/matchmaking/{userId}`.
+2. Only Firebase Anonymous Guest users (`sign_in_provider == 'anonymous'`) or Google-authenticated users with `request.auth.token.email_verified == true` may read or write `/rooms/{roomCode}` or `/matchmaking/{userId}`.
 3. No PII (`email`, `phone`, `address`) is persisted anywhere in Firestore; only bounded `nickname` strings (1-18 chars) and game state live in documents.
 4. `/rooms/{roomCode}` allows `get` only for the room participants (`hostUid` or `guestUid`), while the room is open (`status == 'waiting'`), or when checking non-existent code availability; `/rooms` `list` is completely denied (`allow list: if false`).
 5. On `/rooms/{roomCode}`, turn actions (`game` updates) are only accepted from the currently active seat (`white.uid` when `currentPlayer == 'white'`, `black.uid` when `currentPlayer == 'black'`), require `status == 'playing'` and `winner == null`, and require strictly monotonic `actionSeq == existing().game.actionSeq + 1`.
@@ -11,7 +11,7 @@
 
 ## 2. Adversarial "Dirty Dozen" Payloads (Expected: PERMISSION_DENIED)
 1. **Unauthenticated Room Create**: `auth: null`, create `/rooms/AB23CD` -> denied by `isSignedIn()`.
-2. **Unverified Email Write**: `auth: { uid: 'u1', token: { email_verified: false } }`, create `/rooms/AB23CD` -> denied by `isVerified()`.
+2. **Unverified Non-Anonymous Email Write**: `auth: { uid: 'u1', token: { email_verified: false, firebase: { sign_in_provider: 'password' } } }`, create `/rooms/AB23CD` -> denied by `isGuestOrVerified()`.
 3. **Host Spoofing on Create**: `auth: u1`, create `/rooms/AB23CD` with `hostUid: 'u2'` -> denied by `incoming().hostUid == request.auth.uid`.
 4. **Shadow Ghost Field**: `auth: u1`, create `/rooms/AB23CD` with extra field `isAdmin: true` -> denied by `data.keys().hasOnly(...)`.
 5. **1MB Junk Room ID Poisoning**: `auth: u1`, write `/rooms/AAAA...1500chars` -> denied by `isValidRoomCode(roomCode)`.

@@ -1,8 +1,12 @@
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import { initializeApp, type FirebaseApp } from 'firebase/app';
 import {
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  signInAnonymously,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   type Auth,
@@ -47,6 +51,8 @@ export interface FirebaseAuthUserSummary {
   displayName: string | null;
   email: string | null;
   emailVerified: boolean;
+  isAnonymous: boolean;
+  guestId: string | null;
 }
 
 const hasValidFirebaseConfig = Boolean(
@@ -142,6 +148,37 @@ export function formatFirebaseError(
     return 'Free cloud server daily quota reached. It resets tomorrow — please try again later.';
   }
 
+  if (
+    code === 'auth/admin-restricted-operation' ||
+    code === 'auth/operation-not-allowed' ||
+    /admin-restricted-operation|operation-not-allowed|anonymous.*disabled/i.test(raw)
+  ) {
+    return 'Guest play (Anonymous Auth) is not enabled in Firebase Console yet. Enable Authentication -> Sign-in method -> Anonymous, or tap Use Google ID.';
+  }
+
+  if (
+    /requested action is invalid/i.test(raw) ||
+    code === 'auth/operation-not-supported-in-this-environment'
+  ) {
+    return 'Google sign-in popup cannot complete inside an embedded WebView. Play as Guest (no account needed) or rebuild the Android APK.';
+  }
+
+  if (
+    /credential[-_ ]?cancellation|canceled|cancelled|16:|GetCredentialCancellationException/i.test(
+      raw
+    )
+  ) {
+    return 'Google sign-in was canceled. Tap Sign in with Google to try again.';
+  }
+
+  if (
+    /10:|DEVELOPER_ERROR|developer error|No credentials available|NoCredentialException|GetCredentialProviderConfigurationException|default_web_client_id/i.test(
+      raw
+    )
+  ) {
+    return 'Android Google Sign-In requires this APK SHA-1 fingerprint registered in Firebase Project Settings (com.orbito3d.app).';
+  }
+
   if (code === 'auth/popup-closed-by-user' || /popup-closed-by-user/i.test(raw)) {
     return 'Google sign-in popup was closed before finishing. Tap Sign in with Google to try again.';
   }
@@ -167,7 +204,7 @@ export function formatFirebaseError(
   }
 
   if (isPermissionDeniedError(error)) {
-    return 'Permission denied by Firestore rules. Verify you are signed in with a verified Google account and refresh the room.';
+    return 'Permission denied by Firestore rules. Try rejoining as Guest or signing in with Google ID.';
   }
 
   if (raw && !raw.startsWith('{') && raw.length < 180) {
@@ -186,13 +223,51 @@ export function toAuthUserSummary(
     displayName: user.displayName,
     email: user.email,
     emailVerified: user.emailVerified,
+    isAnonymous: Boolean(user.isAnonymous),
+    guestId: user.isAnonymous
+      ? `Guest #${user.uid.slice(0, 4).toUpperCase()}`
+      : null,
   };
+}
+
+export async function signInFirebaseAsGuest(): Promise<FirebaseAuthUserSummary> {
+  if (!authInstance) {
+    throw new Error('Firebase is not configured in this build.');
+  }
+  if (authInstance.currentUser) {
+    const existing = toAuthUserSummary(authInstance.currentUser);
+    if (existing) return existing;
+  }
+  const cred = await signInAnonymously(authInstance);
+  const summary = toAuthUserSummary(cred.user);
+  if (!summary) {
+    throw new Error('Could not initialize a Guest ID session.');
+  }
+  return summary;
 }
 
 export async function signInFirebaseWithGoogle(): Promise<FirebaseAuthUserSummary> {
   if (!authInstance || !googleProvider) {
     throw new Error('Firebase is not configured in this build.');
   }
+
+  if (Capacitor.isNativePlatform()) {
+    const result = await FirebaseAuthentication.signInWithGoogle({
+      skipNativeAuth: true,
+    });
+    const idToken = result.credential?.idToken;
+    if (!idToken) {
+      throw new Error('Google sign-in did not return an ID token.');
+    }
+    const credential = GoogleAuthProvider.credential(idToken);
+    const cred = await signInWithCredential(authInstance, credential);
+    const summary = toAuthUserSummary(cred.user);
+    if (!summary) {
+      throw new Error('Google sign-in did not return an account.');
+    }
+    return summary;
+  }
+
   const cred = await signInWithPopup(authInstance, googleProvider);
   const summary = toAuthUserSummary(cred.user);
   if (!summary) {
@@ -202,6 +277,11 @@ export async function signInFirebaseWithGoogle(): Promise<FirebaseAuthUserSummar
 }
 
 export async function signOutFirebaseUser(): Promise<void> {
+  if (Capacitor.isNativePlatform()) {
+    await FirebaseAuthentication.signOut().catch(() => {
+      // Ignore native credential state clearing errors
+    });
+  }
   if (!authInstance) return;
   await signOut(authInstance);
 }

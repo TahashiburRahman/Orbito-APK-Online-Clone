@@ -296,16 +296,16 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
               {backendMode === 'firebase' && firebaseAvailable ? (
                 <div className="rounded-xl border border-[#E8C8A0]/12 bg-[#160F0B] px-2.5 py-2 text-[11px] text-[#FAF3EA]">
-                  {firebaseUser ? (
+                  {firebaseUser && !firebaseUser.isAnonymous ? (
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate font-medium">
-                        {firebaseUser.email || firebaseUser.displayName}
+                        {firebaseUser.email || firebaseUser.displayName || 'Google ID'}
                       </span>
                       <button
                         type="button"
                         onClick={() => {
                           void onSignOutGoogle().then(() =>
-                            onToast?.('Signed out of Google')
+                            onToast?.('Signed out — switched to Guest mode')
                           );
                         }}
                         className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
@@ -315,13 +315,17 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     </div>
                   ) : (
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-[#B8A394]">Not signed in</span>
+                      <span className="truncate text-[#B8A394]">
+                        {firebaseUser?.guestId
+                          ? `${firebaseUser.guestId} (No account needed)`
+                          : 'Guest Play Ready (No account needed)'}
+                      </span>
                       <button
                         type="button"
                         onClick={() => void onSignInGoogle()}
                         className="shrink-0 font-semibold text-[#DDA35D] hover:underline"
                       >
-                        Sign in with Google
+                        Use Google ID
                       </button>
                     </div>
                   )}

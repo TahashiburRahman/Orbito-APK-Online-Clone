@@ -12,6 +12,7 @@ import { isNativeApkShell } from './runtimeEnv.ts';
  *   2) Set `VITE_SERVER_URL=https://your-server.com` at `npm run build` time.
  */
 export const PERSONAL_SERVER_URL = '';
+export const PUBLIC_WEB_URL = '';
 
 const ROOM_SESSION_STORAGE_KEY = 'orbito3d.activeRoomSession';
 const ROOM_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
@@ -23,6 +24,13 @@ export function getBuiltInServerUrl(): string {
   const inline = PERSONAL_SERVER_URL.trim().replace(/\/+$/, '');
   if (inline) return inline;
   const raw = import.meta.env.VITE_SERVER_URL as string | undefined;
+  return raw ? raw.trim().replace(/\/+$/, '') : '';
+}
+
+export function getPublicWebUrl(): string {
+  const inline = PUBLIC_WEB_URL.trim().replace(/\/+$/, '');
+  if (inline) return inline;
+  const raw = import.meta.env.VITE_PUBLIC_WEB_URL as string | undefined;
   return raw ? raw.trim().replace(/\/+$/, '') : '';
 }
 
@@ -187,26 +195,26 @@ export function buildWhatsAppInviteMessage(
   inviteUrl?: string
 ): string {
   const cleanCode = roomCode.trim().toUpperCase();
+  const titleLine = 'Orbito 3D — Shifting-Orbit Strategy Board Game';
+  const descLine =
+    'Join my private Orbito 3D match! Place a marble, hit Orbit to rotate the board counterclockwise, and align 4 in a row to win.';
+
   if (inviteUrl && inviteUrl.trim()) {
     return [
-      "🎮 Let's play Orbito 3D!",
-      '',
-      "I've created a private room. Join me and let's see who wins!",
+      titleLine,
+      descLine,
       '',
       `Room Code: ${cleanCode}`,
-      '',
-      'Tap here to join the game:',
-      inviteUrl.trim(),
+      `Join Match: ${inviteUrl.trim()}`,
     ].join('\n');
   }
   return [
-    "🎮 Let's play Orbito 3D!",
-    '',
-    "I've created a private room. Join me and let's see who wins!",
+    titleLine,
+    descLine,
     '',
     `Room Code: ${cleanCode}`,
-    '',
-    'Open Orbito 3D → Create Room → Join with Code and enter the code above.',
+    `Android App Link: orbito://join/${cleanCode}`,
+    `Open Orbito 3D -> Create Room -> Enter Code ${cleanCode} to play!`,
   ].join('\n');
 }
 

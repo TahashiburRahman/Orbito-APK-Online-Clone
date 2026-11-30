@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   formatFirebaseError,
   isFirebaseConfigured,
+  signInFirebaseAsGuest,
   signInFirebaseWithGoogle,
   signOutFirebaseUser,
   subscribeFirebaseAuth,
@@ -11,6 +12,8 @@ import type { PlayerColor } from '../game/types.ts';
 import { isNativeApkShell } from '../utils/runtimeEnv.ts';
 import {
   clearActiveRoomSession,
+  deriveSharedPreviewOrigin,
+  getPublicWebUrl,
   isPrivateDevPreviewOrigin,
   isShareablePublicOrigin,
   loadActiveRoomSession,
@@ -169,15 +172,52 @@ export function useOnlineRoom(options?: {
     return () => unsub();
   }, []);
 
-  // Sync shareBaseUrl + apkDownloadUrl
+  // Sync shareBaseUrl + apkDownloadUrl (verify derived preview URL is actually live before sharing)
   useEffect(() => {
     if (backendMode === 'firebase') {
-      const webOrigin =
-        typeof window !== 'undefined' && !isNativeApkShell()
-          ? window.location.origin
-          : activeServerOrigin;
-      setShareBaseUrl(webOrigin);
       setApkDownloadUrl(null);
+      const configuredPublic = getPublicWebUrl();
+      if (configuredPublic && isShareablePublicOrigin(configuredPublic)) {
+        setShareBaseUrl(configuredPublic);
+        return;
+      }
+
+      if (typeof window !== 'undefined' && !isNativeApkShell()) {
+        const origin = window.location.origin;
+        if (isShareablePublicOrigin(origin)) {
+          setShareBaseUrl(origin);
+          return;
+        }
+        if (isPrivateDevPreviewOrigin(origin)) {
+          setShareBaseUrl('');
+          const derived = deriveSharedPreviewOrigin(origin);
+          if (!derived) return;
+
+          let cancelled = false;
+          const controller = new AbortController();
+          const timer = window.setTimeout(() => controller.abort(), 2500);
+          fetch(`${derived}/api/health`, { signal: controller.signal })
+            .then((res) => {
+              if (!cancelled && res.ok) {
+                setShareBaseUrl(derived);
+              }
+            })
+            .catch(() => {
+              // Shared preview URL not published yet (404) — avoid broken links
+            })
+            .finally(() => {
+              window.clearTimeout(timer);
+            });
+
+          return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+            controller.abort();
+          };
+        }
+      }
+
+      setShareBaseUrl('');
       return;
     }
 
@@ -339,11 +379,11 @@ export function useOnlineRoom(options?: {
       return firebaseUserRef.current;
     }
     try {
-      const signedIn = await signInFirebaseWithGoogle();
-      setFirebaseUser(signedIn);
-      firebaseUserRef.current = signedIn;
+      const guest = await signInFirebaseAsGuest();
+      setFirebaseUser(guest);
+      firebaseUserRef.current = guest;
       setError(null);
-      return signedIn;
+      return guest;
     } catch (err) {
       setConnectingAction(null);
       setIsSearchingRandom(false);
@@ -351,7 +391,7 @@ export function useOnlineRoom(options?: {
       setError(
         formatFirebaseError(
           err,
-          'Google Sign-In is required to play on the Firebase Mini Server.'
+          'Could not start a Guest session on the cloud server. Check your connection or tap Use Google ID.'
         )
       );
       return null;
@@ -360,9 +400,31 @@ export function useOnlineRoom(options?: {
 
   const signInWithGoogle = useCallback(async (): Promise<boolean> => {
     setError(null);
-    const user = await ensureFirebaseSignedIn();
-    return Boolean(user);
-  }, [ensureFirebaseSignedIn]);
+    const prevUid = firebaseUserRef.current?.uid ?? null;
+    try {
+      const signedIn = await signInFirebaseWithGoogle();
+      if (prevUid && prevUid !== signedIn.uid && activeCodeRef.current) {
+        clearFirebaseSubscriptions();
+        activeCodeRef.current = null;
+        clearActiveRoomSession();
+        setRoom(null);
+        setMySeat(null);
+        setIsSearchingRandom(false);
+        setConnectionState('idle');
+      }
+      setFirebaseUser(signedIn);
+      firebaseUserRef.current = signedIn;
+      return true;
+    } catch (err) {
+      setError(
+        formatFirebaseError(
+          err,
+          'Could not sign in with Google ID. You can still play and invite friends as a Guest.'
+        )
+      );
+      return false;
+    }
+  }, [clearFirebaseSubscriptions]);
 
   const signOutGoogle = useCallback(async (): Promise<void> => {
     clearFirebaseSubscriptions();

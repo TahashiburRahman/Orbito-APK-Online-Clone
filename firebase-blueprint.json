@@ -2,7 +2,7 @@
   "entities": {
     "PlayerSeat": {
       "title": "PlayerSeat",
-      "description": "Authenticated participant seated in White or Black inside an Orbito room.",
+      "description": "Authenticated participant (Guest anonymous UID or Google UID) seated in White or Black inside an Orbito room.",
       "type": "object",
       "properties": {
         "uid": {

@@ -834,6 +834,11 @@ function renderJoinFallbackHtml(options: {
     statusMessage = `${escapeHtml(hostNickname)} is waiting for you to join the match!`;
   }
 
+  const ogImageUrl = cleanOrigin ? `${cleanOrigin}/og-image.png` : '/og-image.png';
+  const joinUrl = cleanOrigin
+    ? `${cleanOrigin}/join/${encodeURIComponent(code)}`
+    : `/join/${encodeURIComponent(code)}`;
+
   const safeApkHref = apkDownloadUrl ? escapeHtml(apkDownloadUrl) : '';
   const inlineData = JSON.stringify({
     code,
@@ -847,11 +852,24 @@ function renderJoinFallbackHtml(options: {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <title>Join Orbito 3D Room ${safeCode}</title>
-  <meta name="description" content="Join Orbito 3D private room ${safeCode}. Play in the Orbito 3D Android app or web browser." />
-  <meta property="og:title" content="Let's play Orbito 3D! Room ${safeCode}" />
-  <meta property="og:description" content="Tap to join my private Orbito 3D match (${safeCode})." />
+  <title>Orbito 3D — Join Room ${safeCode}</title>
+  <meta name="description" content="Join my private Orbito 3D match (Room ${safeCode}). Place a marble, hit Orbit to rotate the board counterclockwise, and align 4 in a row to win." />
+  <meta property="og:site_name" content="Orbito 3D" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="${escapeHtml(joinUrl)}" />
+  <meta property="og:title" content="Orbito 3D — Join Private Room ${safeCode}" />
+  <meta property="og:description" content="Tap to join my private Orbito 3D match (${safeCode}). Play on Android or in your browser." />
+  <meta property="og:image" content="${escapeHtml(ogImageUrl)}" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="Orbito 3D shifting wooden strategy board with white and black marbles" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Orbito 3D — Join Private Room ${safeCode}" />
+  <meta name="twitter:description" content="Tap to join my private Orbito 3D match (${safeCode}). Place a marble, hit Orbit, and align 4 to win!" />
+  <meta name="twitter:image" content="${escapeHtml(ogImageUrl)}" />
   <meta name="theme-color" content="#1A120E" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <style>
     * { box-sizing: border-box; }
@@ -1080,8 +1098,15 @@ function renderJoinFallbackHtml(options: {
       if (copyLinkBtn) {
         copyLinkBtn.addEventListener('click', function () {
           if (navigator.clipboard) {
-            navigator.clipboard.writeText(window.location.href).then(function () {
-              hint.textContent = 'Invite link copied!';
+            var inviteCopy = [
+              'Orbito 3D — Shifting-Orbit Strategy Board Game',
+              'Join my private Orbito 3D match! Place a marble, hit Orbit to rotate the board counterclockwise, and align 4 in a row to win.',
+              '',
+              'Room Code: ' + data.code,
+              'Join Match: ' + window.location.href
+            ].join('\n');
+            navigator.clipboard.writeText(inviteCopy).then(function () {
+              hint.textContent = 'Invite with title & link copied!';
             }).catch(function () {});
           }
         });

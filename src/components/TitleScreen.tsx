@@ -34,8 +34,6 @@ import {
   buildInviteLink,
   buildWhatsAppInviteMessage,
   buildWhatsAppShareHref,
-  deriveSharedPreviewOrigin,
-  isPrivateDevPreviewOrigin,
   isValidRoomCode,
   parseRoomCodeFromInput,
 } from '../utils/serverConfig.ts';
@@ -114,21 +112,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   useEffect(() => {
     if (!initialRoomCode) return;
     if (onlineRoomSnapshot) return;
-    if (backendMode === 'firebase') {
-      if (authLoading) {
-        setInviteStatus({
-          state: 'checking',
-          message: `Preparing Room ${initialRoomCode}…`,
-        });
-        return;
-      }
-      if (!firebaseUser) {
-        setInviteStatus({
-          state: 'idle',
-          message: null,
-        });
-        return;
-      }
+    if (backendMode === 'firebase' && authLoading) {
+      setInviteStatus({
+        state: 'checking',
+        message: `Preparing Room ${initialRoomCode}…`,
+      });
+      return;
     }
     if (autoJoinedCodeRef.current === initialRoomCode && inviteRetryTick === 0) return;
 
@@ -218,14 +207,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       !hasIncomingRematch
   );
 
-  const rawShareBase = online.shareBaseUrl || online.activeServerOrigin;
-  const firebaseSharedFallback =
-    online.backendMode === 'firebase' && isPrivateDevPreviewOrigin(rawShareBase)
-      ? deriveSharedPreviewOrigin(rawShareBase)
-      : null;
-  const shareBase = firebaseSharedFallback || rawShareBase;
-  const canSharePublicInvite =
-    online.canSharePublicInvite || Boolean(firebaseSharedFallback);
+  const shareBase = online.shareBaseUrl;
+  const canSharePublicInvite = online.canSharePublicInvite;
   const shareUrl =
     activeRoom && shareBase && canSharePublicInvite
       ? buildInviteLink(shareBase, activeRoom.code, online.backendMode)
@@ -256,7 +239,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
   const handleCopyLink = async () => {
     if (!activeRoom) return;
-    const textToCopy = shareUrl || whatsAppMessage || activeRoom.code;
+    const textToCopy =
+      whatsAppMessage ||
+      buildWhatsAppInviteMessage(activeRoom.code, shareUrl || undefined);
     onTapFeedback();
     try {
       await navigator.clipboard.writeText(textToCopy);
@@ -270,12 +255,19 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const handleNativeShare = async () => {
     onTapFeedback();
     if (!activeRoom) return;
-    const shareText = buildWhatsAppInviteMessage(activeRoom.code, shareUrl);
+    const shareTitle = 'Orbito 3D — Shifting-Orbit Strategy Board Game';
+    const shareBodyWithUrl = buildWhatsAppInviteMessage(activeRoom.code, shareUrl);
+    const nativeBodyWithoutDuplicateUrl = [
+      'Join my private Orbito 3D match! Place a marble, hit Orbit to rotate the board counterclockwise, and align 4 in a row to win.',
+      '',
+      `Room Code: ${activeRoom.code}`,
+    ].join('\n');
+
     if (Capacitor.isNativePlatform()) {
       try {
         await Share.share({
-          title: 'Join my Orbito 3D Match',
-          text: shareText,
+          title: shareTitle,
+          text: shareUrl ? nativeBodyWithoutDuplicateUrl : shareBodyWithUrl,
           ...(shareUrl ? { url: shareUrl } : {}),
           dialogTitle: 'Invite a Friend to Orbito 3D',
         });
@@ -290,8 +282,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     }
     try {
       await navigator.share({
-        title: 'Join my Orbito 3D Match',
-        text: shareText,
+        title: shareTitle,
+        text: shareUrl ? nativeBodyWithoutDuplicateUrl : shareBodyWithUrl,
         ...(shareUrl ? { url: shareUrl } : {}),
       });
     } catch (err) {
@@ -665,11 +657,16 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   {shareUrl}
                 </div>
               ) : (
-                <p className="text-center text-[11px] text-[#B8A394]">
-                  Friends can open Orbito 3D → Create Room → Join with Code{' '}
+                <p className="text-center text-[11px] leading-relaxed text-[#B8A394]">
+                  Share Room Code{' '}
                   <span className="font-mono font-semibold text-[#FAF3EA]">
                     {activeRoom.code}
+                  </span>{' '}
+                  — friends can join immediately as a Guest in Orbito 3D (APK link:{' '}
+                  <span className="font-mono text-[#DFCBBB]">
+                    orbito://join/{activeRoom.code}
                   </span>
+                  ).
                 </p>
               )}
 
@@ -863,10 +860,12 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DDA35D]/25 bg-[#160F0B]/85 px-3 py-2 text-[11px]">
                   <span className="truncate text-[#DFCBBB]">
                     {online.firebaseUser
-                      ? `Online Ready · ${online.firebaseUser.displayName || online.firebaseUser.email || 'Signed in'}`
-                      : 'Free Cloud Server · Google Sign-In required'}
+                      ? online.firebaseUser.isAnonymous
+                        ? `${online.firebaseUser.guestId || 'Guest ID'} · Ready (No account needed)`
+                        : `Google ID · ${online.firebaseUser.displayName || online.firebaseUser.email}`
+                      : 'Guest Play Ready · No account required'}
                   </span>
-                  {!online.firebaseUser && (
+                  {(!online.firebaseUser || online.firebaseUser.isAnonymous) && (
                     <button
                       type="button"
                       onClick={() => {
@@ -875,7 +874,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       }}
                       className="shrink-0 rounded-lg border border-[#DDA35D]/40 bg-[#DDA35D]/15 px-2.5 py-1 font-semibold text-[#FAF3EA] transition active:scale-95"
                     >
-                      Sign In
+                      Use Google ID
                     </button>
                   )}
                 </div>
@@ -910,9 +909,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         ? 'Opening live matchmaking channel…'
                         : online.isSearchingRandom
                           ? 'Currently looking for a random opponent…'
-                          : online.backendMode === 'firebase' && !online.firebaseUser
-                            ? 'Sign in with Google & find a live opponent'
-                            : 'Play a random live opponent'}
+                          : 'Play live as Guest or with Google ID'}
                     </div>
                   </div>
                 </div>
@@ -1064,22 +1061,26 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               )}
 
-              {/* Automatic Online Backend Status (zero URL input required) */}
+              {/* Automatic Online Backend Status (Guest ID or optional Google ID) */}
               {online.backendMode === 'firebase' ? (
                 <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#DDA35D]/30 bg-[#160F0B]/85 px-3 py-2.5 text-xs">
                   <div className="min-w-0">
                     <p className="font-semibold text-[#FAF3EA]">
-                      Free Cloud Server
+                      {online.firebaseUser && !online.firebaseUser.isAnonymous
+                        ? 'Google ID Connected'
+                        : 'Guest Play Ready'}
                     </p>
                     <p className="truncate text-[11px] text-[#DFCBBB]">
                       {online.firebaseUser
-                        ? `Signed in: ${online.firebaseUser.email || online.firebaseUser.displayName}`
+                        ? online.firebaseUser.isAnonymous
+                          ? `${online.firebaseUser.guestId || 'Guest ID'} — invite or join without an account`
+                          : `${online.firebaseUser.email || online.firebaseUser.displayName}`
                         : initialRoomCode
-                          ? `Sign in with Google to auto-join Room ${initialRoomCode}`
-                          : 'Sign in with Google to host or join live rooms'}
+                          ? `Auto-joining Room ${initialRoomCode} as Guest…`
+                          : 'Create & share invites instantly as Guest or Google ID'}
                     </p>
                   </div>
-                  {!online.firebaseUser && (
+                  {(!online.firebaseUser || online.firebaseUser.isAnonymous) && (
                     <button
                       type="button"
                       onClick={() => {
@@ -1088,7 +1089,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       }}
                       className="shrink-0 rounded-xl bg-gradient-to-r from-[#B8442C] to-[#D45D3E] px-3 py-1.5 text-[11px] font-bold text-[#FAF3EA] transition active:scale-95"
                     >
-                      Sign In
+                      Google ID
                     </button>
                   )}
                 </div>
