@@ -73,9 +73,9 @@ jobs:
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --legacy-peer-deps
           else
-            npm install --no-audit --no-fund
+            npm install --legacy-peer-deps --no-audit --no-fund
           fi
 
       - name: Type-check TypeScript
@@ -106,7 +106,7 @@ jobs:
       - name: Build production web assets into dist/
         env:
           VITE_SERVER_URL: ${{ steps.config.outputs.server_url }}
-          VITE_PUBLIC_WEB_URL: ${{ inputs.app_link_host != '' && format('https://{0}', inputs.app_link_host) || '' }}
+          VITE_PUBLIC_WEB_URL: ${{ inputs.app_link_host && format('https://{0}', inputs.app_link_host) || '' }}
         run: npm run build
 
       - name: Sync assets to Capacitor Android project
