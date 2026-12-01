@@ -121,6 +121,10 @@
         "black": {
           "$ref": "#/entities/PlayerSeat"
         },
+        "guests": {
+          "type": "array",
+          "description": "Bounded list of up to 5 guest viewer UIDs watching this match."
+        },
         "game": {
           "$ref": "#/entities/OrbitoGameState"
         },

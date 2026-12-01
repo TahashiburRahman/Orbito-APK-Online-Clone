@@ -31,7 +31,6 @@ import type { CameraPreset } from '../three/OrbitoScene.ts';
 import {
   buildInviteLink,
   buildWhatsAppInviteMessage,
-  isShareablePublicOrigin,
   type OnlineBackendMode,
 } from '../utils/serverConfig.ts';
 
@@ -283,6 +282,10 @@ export const GameHud: React.FC<GameHudProps> = ({
       gameState.turnStep === 'orbit'
         ? 'Orbiting counterclockwise…'
         : 'Moving marble…';
+  } else if (mode === 'online' && !mySeat) {
+    const guestCount = onlineRoom?.viewerCount ?? 1;
+    const maxGuests = onlineRoom?.maxGuests ?? 5;
+    stepInstruction = `Guest (${guestCount}/${maxGuests}) · ${activePlayerName}'s turn`;
   } else if (mode === 'online' && !isMyTurn) {
     stepInstruction = `Waiting for ${activePlayerName}…`;
   } else if (gameState.turnStep === 'orbit') {
@@ -300,10 +303,10 @@ export const GameHud: React.FC<GameHudProps> = ({
   const handleCopyInvite = async () => {
     if (!onlineRoom) return;
     onTapFeedback();
-    const inviteUrl = isShareablePublicOrigin(shareBaseUrl)
+    const inviteUrl = shareBaseUrl
       ? buildInviteLink(shareBaseUrl, onlineRoom.code, backendMode)
       : '';
-    const textToCopy = buildWhatsAppInviteMessage(onlineRoom.code, inviteUrl);
+    const textToCopy = inviteUrl || buildWhatsAppInviteMessage(onlineRoom.code);
     try {
       await navigator.clipboard.writeText(textToCopy);
       setCopiedLink(true);
@@ -359,6 +362,17 @@ export const GameHud: React.FC<GameHudProps> = ({
 
           {/* Right: Top-Down Camera Toggle + Room Code + Pause Button */}
           <div className="flex items-center gap-1.5">
+            {mode === 'online' && onlineRoom && (onlineRoom.viewerCount ?? 0) > 0 && (
+              <div
+                className="wood-panel inline-flex h-11 items-center gap-1 rounded-full border border-[#DDA35D]/35 px-2.5 text-[11px] font-semibold text-[#DDA35D]"
+                title={`${onlineRoom.viewerCount}/${onlineRoom.maxGuests ?? 5} Guests watching`}
+              >
+                <Eye className="h-3.5 w-3.5" />
+                <span>
+                  {onlineRoom.viewerCount}/{onlineRoom.maxGuests ?? 5}
+                </span>
+              </div>
+            )}
             {mode === 'online' && onlineRoom && (
               <button
                 type="button"

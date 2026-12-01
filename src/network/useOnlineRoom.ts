@@ -11,12 +11,14 @@ import {
 import type { PlayerColor } from '../game/types.ts';
 import { isNativeApkShell } from '../utils/runtimeEnv.ts';
 import {
+  buildWebSocketUrl,
   clearActiveRoomSession,
   deriveSharedPreviewOrigin,
   getPublicWebUrl,
   isPrivateDevPreviewOrigin,
   isShareablePublicOrigin,
   loadActiveRoomSession,
+  markActiveRoomSessionClosed,
   type OnlineBackendMode,
   resolveActiveServerOrigin,
   resolveDefaultBackendMode,
@@ -82,7 +84,7 @@ export interface OnlineRoomHook {
 const CONNECT_TIMEOUT_MS = 15000;
 const LOOKUP_TIMEOUT_MS = 15000;
 const MAX_RECONNECT_ATTEMPTS = 6;
-const CLIENT_PING_INTERVAL_MS = 20000;
+const CLIENT_PING_INTERVAL_MS = 25000;
 const PONG_WAIT_TIMEOUT_MS = 7000;
 
 function buildUnreachableErrorMessage(serverOrigin: string): string {
@@ -143,6 +145,8 @@ export function useOnlineRoom(options?: {
 
   const sessionTokenRef = useRef<string | null>(null);
   const activeCodeRef = useRef<string | null>(null);
+  const mySeatRef = useRef<PlayerColor | null>(null);
+  const isViewerRef = useRef<boolean>(false);
   const nicknameRef = useRef<string>('Player');
   const pendingMessagesRef = useRef<ClientToServerMessage[]>([]);
   const lastIntentRef = useRef<ClientToServerMessage | null>(null);
@@ -183,13 +187,12 @@ export function useOnlineRoom(options?: {
       }
 
       if (typeof window !== 'undefined' && !isNativeApkShell()) {
-        const origin = window.location.origin;
+        const origin = window.location.origin.replace(/\/+$/, '');
+        setShareBaseUrl(origin);
         if (isShareablePublicOrigin(origin)) {
-          setShareBaseUrl(origin);
           return;
         }
         if (isPrivateDevPreviewOrigin(origin)) {
-          setShareBaseUrl('');
           const derived = deriveSharedPreviewOrigin(origin);
           if (!derived) return;
 
@@ -203,7 +206,7 @@ export function useOnlineRoom(options?: {
               }
             })
             .catch(() => {
-              // Shared preview URL not published yet (404) — avoid broken links
+              // Shared preview URL not published yet (404) — keep current origin
             })
             .finally(() => {
               window.clearTimeout(timer);
@@ -215,6 +218,7 @@ export function useOnlineRoom(options?: {
             controller.abort();
           };
         }
+        return;
       }
 
       setShareBaseUrl('');
@@ -313,12 +317,18 @@ export function useOnlineRoom(options?: {
     (code: string, uid: string, seatHint: PlayerColor | null) => {
       clearFirebaseSubscriptions();
       activeCodeRef.current = code;
-      saveActiveRoomSession({
-        code,
-        sessionToken: uid,
-        nickname: nicknameRef.current,
-        serverOrigin: 'firebase',
-      });
+      mySeatRef.current = seatHint;
+      isViewerRef.current = seatHint === null;
+      if (seatHint !== null) {
+        saveActiveRoomSession({
+          code,
+          sessionToken: uid,
+          nickname: nicknameRef.current,
+          serverOrigin: 'firebase',
+        });
+      } else {
+        clearActiveRoomSession();
+      }
 
       firebaseRoomUnsubRef.current = subscribeFirebaseRoom(
         code,
@@ -327,6 +337,8 @@ export function useOnlineRoom(options?: {
           if (!nextRoom) {
             clearFirebaseSubscriptions();
             activeCodeRef.current = null;
+            mySeatRef.current = null;
+            isViewerRef.current = false;
             clearActiveRoomSession();
             setRoom(null);
             setMySeat(null);
@@ -335,6 +347,8 @@ export function useOnlineRoom(options?: {
           }
 
           const resolvedSeat = detectedSeat ?? seatHint;
+          mySeatRef.current = resolvedSeat;
+          isViewerRef.current = resolvedSeat === null;
           const prevRoom = prevFirebaseRoomRef.current;
           if (prevRoom && resolvedSeat) {
             const oppSeat = resolvedSeat === 'white' ? 'black' : 'white';
@@ -449,14 +463,20 @@ export function useOnlineRoom(options?: {
       const serverOrigin = activeServerOriginRef.current;
 
       if (initialMsg) {
-        pendingMessagesRef.current.push(initialMsg);
         if (
           initialMsg.type === 'room:create' ||
           initialMsg.type === 'room:join' ||
           initialMsg.type === 'matchmaking:join'
         ) {
+          pendingMessagesRef.current = pendingMessagesRef.current.filter(
+            (m) =>
+              m.type !== 'room:create' &&
+              m.type !== 'room:join' &&
+              m.type !== 'matchmaking:join'
+          );
           lastIntentRef.current = initialMsg;
         }
+        pendingMessagesRef.current.push(initialMsg);
       }
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -479,6 +499,12 @@ export function useOnlineRoom(options?: {
 
       const existing = wsRef.current;
       if (existing && existing.readyState === WebSocket.OPEN) {
+        manualLeaveRef.current = false;
+        setConnectionState('connected');
+        if (actionHint) {
+          setConnectingAction(actionHint);
+          setError(null);
+        }
         while (pendingMessagesRef.current.length > 0) {
           const m = pendingMessagesRef.current.shift()!;
           existing.send(JSON.stringify(m));
@@ -491,11 +517,13 @@ export function useOnlineRoom(options?: {
       }
 
       manualLeaveRef.current = false;
-      const isReconnect = Boolean(activeCodeRef.current && sessionTokenRef.current);
+      const isReconnect = Boolean(
+        activeCodeRef.current && (sessionTokenRef.current || isViewerRef.current)
+      );
       setConnectionState(isReconnect ? 'reconnecting' : 'connecting');
       setConnectingAction(actionHint ?? (isReconnect ? 'reconnect' : null));
 
-      const wsUrl = `${serverOrigin.replace(/^http/i, 'ws')}/ws`;
+      const wsUrl = buildWebSocketUrl(serverOrigin);
 
       let ws: WebSocket;
       try {
@@ -572,17 +600,23 @@ export function useOnlineRoom(options?: {
           }
         }, CLIENT_PING_INTERVAL_MS);
 
+        const firstPending = pendingMessagesRef.current[0];
+        const firstIsRoomEntry =
+          firstPending?.type === 'room:join' ||
+          firstPending?.type === 'room:create' ||
+          firstPending?.type === 'matchmaking:join';
+
         if (
           activeCodeRef.current &&
-          sessionTokenRef.current &&
-          pendingMessagesRef.current.length === 0
+          (sessionTokenRef.current || isViewerRef.current) &&
+          !firstIsRoomEntry
         ) {
           ws.send(
             JSON.stringify({
               type: 'room:join',
               code: activeCodeRef.current,
               nickname: nicknameRef.current,
-              sessionToken: sessionTokenRef.current,
+              ...(sessionTokenRef.current ? { sessionToken: sessionTokenRef.current } : {}),
             } satisfies ClientToServerMessage)
           );
         }
@@ -606,19 +640,28 @@ export function useOnlineRoom(options?: {
           }
           if (data.type === 'room:joined') {
             activeCodeRef.current = data.code;
-            sessionTokenRef.current = data.sessionToken;
-            saveActiveRoomSession({
-              code: data.code,
-              sessionToken: data.sessionToken,
-              nickname: nicknameRef.current,
-              serverOrigin: activeServerOriginRef.current,
-            });
+            mySeatRef.current = data.seat;
+            isViewerRef.current = data.seat === null;
+            if (data.seat !== null && data.sessionToken) {
+              sessionTokenRef.current = data.sessionToken;
+              saveActiveRoomSession({
+                code: data.code,
+                sessionToken: data.sessionToken,
+                nickname: nicknameRef.current,
+                serverOrigin: activeServerOriginRef.current,
+              });
+            } else {
+              sessionTokenRef.current = null;
+              clearActiveRoomSession();
+            }
+            setConnectionState('connected');
             setIsSearchingRandom(false);
             setConnectingAction(null);
             setMySeat(data.seat);
             setRoom(data.room);
             setError(null);
           } else if (data.type === 'matchmaking:waiting') {
+            setConnectionState('connected');
             setIsSearchingRandom(true);
             setConnectingAction(null);
             setError(null);
@@ -626,6 +669,7 @@ export function useOnlineRoom(options?: {
             setIsSearchingRandom(false);
             setConnectingAction(null);
           } else if (data.type === 'room:state') {
+            setConnectionState('connected');
             setRoom(data.room);
           } else if (data.type === 'room:notice') {
             showNotice(data.message);
@@ -639,6 +683,8 @@ export function useOnlineRoom(options?: {
             ) {
               activeCodeRef.current = null;
               sessionTokenRef.current = null;
+              mySeatRef.current = null;
+              isViewerRef.current = false;
               clearActiveRoomSession();
               setRoom(null);
               setMySeat(null);
@@ -675,7 +721,7 @@ export function useOnlineRoom(options?: {
           return;
         }
 
-        if (activeCodeRef.current && sessionTokenRef.current) {
+        if (activeCodeRef.current && (sessionTokenRef.current || isViewerRef.current)) {
           const nextAttempt = reconnectCountRef.current + 1;
           if (nextAttempt > MAX_RECONNECT_ATTEMPTS) {
             setConnectionState('error');
@@ -720,13 +766,13 @@ export function useOnlineRoom(options?: {
         attachFirebaseRoomListener(
           activeCodeRef.current,
           firebaseUserRef.current.uid,
-          null
+          mySeatRef.current
         );
       }
       return;
     }
 
-    if (!activeCodeRef.current || !sessionTokenRef.current) return;
+    if (!activeCodeRef.current || (!sessionTokenRef.current && !isViewerRef.current)) return;
     const ws = wsRef.current;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
       reconnectCountRef.current = 0;
@@ -756,7 +802,7 @@ export function useOnlineRoom(options?: {
     }
   }, [attachFirebaseRoomListener, connectAndSend]);
 
-  // Listen to browser network changes and visibility changes
+  // Listen to browser network changes, visibility changes, and tab unload for reconnect recovery
   useEffect(() => {
     const onOnline = () => notifyAppResumed();
     const onVisibility = () => {
@@ -764,10 +810,19 @@ export function useOnlineRoom(options?: {
         notifyAppResumed();
       }
     };
+    const onTabHideOrClose = () => {
+      if (backendModeRef.current === 'server' && activeCodeRef.current && sessionTokenRef.current) {
+        markActiveRoomSessionClosed();
+      }
+    };
     window.addEventListener('online', onOnline);
+    window.addEventListener('pagehide', onTabHideOrClose);
+    window.addEventListener('beforeunload', onTabHideOrClose);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('pagehide', onTabHideOrClose);
+      window.removeEventListener('beforeunload', onTabHideOrClose);
       document.removeEventListener('visibilitychange', onVisibility);
     };
   }, [notifyAppResumed]);
@@ -841,6 +896,8 @@ export function useOnlineRoom(options?: {
     }
     activeCodeRef.current = null;
     sessionTokenRef.current = null;
+    mySeatRef.current = null;
+    isViewerRef.current = false;
     pendingMessagesRef.current = [];
     lastIntentRef.current = null;
     firebaseLastActionRef.current = null;
@@ -856,18 +913,27 @@ export function useOnlineRoom(options?: {
     setConnectionState('idle');
   }, [clearConnectTimer, clearFirebaseSubscriptions, clearHeartbeatTimers]);
 
-  const lookupRoom = useCallback(async (code: string): Promise<RoomLookupResponse> => {
-    const cleanCode = code.trim().toUpperCase();
-    if (backendModeRef.current === 'firebase') {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        return {
-          exists: false,
-          code: cleanCode,
-          reason: 'You appear to be offline. Reconnect to check this room.',
-        };
+  const lookupRoom = useCallback(
+    async (code: string): Promise<RoomLookupResponse> => {
+      const cleanCode = code.trim().toUpperCase();
+      if (backendModeRef.current === 'firebase') {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          return {
+            exists: false,
+            code: cleanCode,
+            reason: 'You appear to be offline. Reconnect to check this room.',
+          };
+        }
+        const user = await ensureFirebaseSignedIn();
+        if (!user) {
+          return {
+            exists: false,
+            code: cleanCode,
+            reason: 'Could not connect to the cloud server as Guest.',
+          };
+        }
+        return firebaseLookupRoom(cleanCode);
       }
-      return firebaseLookupRoom(cleanCode);
-    }
 
     const serverOrigin = activeServerOriginRef.current;
 
@@ -909,6 +975,14 @@ export function useOnlineRoom(options?: {
           reason: `Server returned status ${res.status} while checking room ${cleanCode}.`,
         };
       }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        return {
+          exists: false,
+          code: cleanCode,
+          reason: `Room lookup returned an unexpected response while checking ${cleanCode}. Tap Retry or open the published app URL.`,
+        };
+      }
       const data = (await res.json()) as RoomLookupResponse;
       return data;
     } catch (err) {
@@ -928,7 +1002,7 @@ export function useOnlineRoom(options?: {
       window.clearTimeout(armTimerId);
       if (timeoutId !== null) window.clearTimeout(timeoutId);
     }
-  }, []);
+  }, [ensureFirebaseSignedIn]);
 
   const createRoom = useCallback(
     (nickname: string) => {
@@ -936,6 +1010,8 @@ export function useOnlineRoom(options?: {
       nicknameRef.current = cleanName;
       activeCodeRef.current = null;
       sessionTokenRef.current = null;
+      mySeatRef.current = null;
+      isViewerRef.current = false;
       clearActiveRoomSession();
       reconnectCountRef.current = 0;
       setReconnectAttempt(0);
@@ -1050,6 +1126,8 @@ export function useOnlineRoom(options?: {
       nicknameRef.current = cleanName;
       activeCodeRef.current = null;
       sessionTokenRef.current = null;
+      mySeatRef.current = null;
+      isViewerRef.current = false;
       clearActiveRoomSession();
       reconnectCountRef.current = 0;
       setReconnectAttempt(0);
@@ -1183,7 +1261,7 @@ export function useOnlineRoom(options?: {
       return;
     }
 
-    if (activeCodeRef.current && sessionTokenRef.current) {
+    if (activeCodeRef.current && (sessionTokenRef.current || isViewerRef.current)) {
       connectAndSend(undefined, 'reconnect');
     } else if (lastIntentRef.current) {
       const intent = lastIntentRef.current;
@@ -1208,7 +1286,7 @@ export function useOnlineRoom(options?: {
 
   const sendAction = useCallback(
     (action: { type: 'place'; cell: number } | { type: 'move'; from: number; to: number }) => {
-      if (!activeCodeRef.current) return;
+      if (!activeCodeRef.current || !mySeatRef.current) return;
       if (backendModeRef.current === 'firebase') {
         void firebaseSendAction(activeCodeRef.current, action).catch((err) => {
           setError(formatFirebaseError(err, 'Could not apply move.'));
@@ -1221,7 +1299,7 @@ export function useOnlineRoom(options?: {
   );
 
   const sendOrbit = useCallback(() => {
-    if (!activeCodeRef.current) return;
+    if (!activeCodeRef.current || !mySeatRef.current) return;
     if (backendModeRef.current === 'firebase') {
       void firebaseSendOrbit(activeCodeRef.current).catch((err) => {
         setError(formatFirebaseError(err, 'Could not apply Orbit.'));
@@ -1232,7 +1310,7 @@ export function useOnlineRoom(options?: {
   }, [connectAndSend]);
 
   const requestRematch = useCallback(() => {
-    if (!activeCodeRef.current) return;
+    if (!activeCodeRef.current || !mySeatRef.current) return;
     if (backendModeRef.current === 'firebase') {
       void firebaseRequestRematch(activeCodeRef.current).catch((err) => {
         setError(formatFirebaseError(err, 'Could not request rematch.'));
@@ -1271,6 +1349,8 @@ export function useOnlineRoom(options?: {
     wsRef.current = null;
     activeCodeRef.current = null;
     sessionTokenRef.current = null;
+    mySeatRef.current = null;
+    isViewerRef.current = false;
     clearActiveRoomSession();
     pendingMessagesRef.current = [];
     lastIntentRef.current = null;

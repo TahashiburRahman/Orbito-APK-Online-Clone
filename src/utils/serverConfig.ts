@@ -20,6 +20,10 @@ const ROOM_CODE_REGEX = /^[A-Z2-9]{6}$/;
 
 export type OnlineBackendMode = 'firebase' | 'server';
 
+const TAB_ID_STORAGE_KEY = 'orbito3d.tabId';
+const CLOSED_TAB_SESSIONS_KEY = 'orbito3d.tabSessions';
+const BACKEND_MODE_STORAGE_KEY = 'orbito3d.backendMode';
+
 export function getBuiltInServerUrl(): string {
   const inline = PERSONAL_SERVER_URL.trim().replace(/\/+$/, '');
   if (inline) return inline;
@@ -34,8 +38,42 @@ export function getPublicWebUrl(): string {
   return raw ? raw.trim().replace(/\/+$/, '') : '';
 }
 
+function isLocalBrowserHost(): boolean {
+  if (typeof window === 'undefined' || isNativeApkShell()) return false;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host === '[::1]'
+  );
+}
+
 export function resolveDefaultBackendMode(): OnlineBackendMode {
   if (getBuiltInServerUrl()) {
+    return 'server';
+  }
+  if (typeof window !== 'undefined') {
+    try {
+      const param = new URLSearchParams(window.location.search)
+        .get('backend')
+        ?.trim()
+        .toLowerCase();
+      if (param === 'ws' || param === 'server') return 'server';
+      if (param === 'firebase' && isFirebaseConfigured) return 'firebase';
+
+      const stored = window.localStorage
+        .getItem(BACKEND_MODE_STORAGE_KEY)
+        ?.trim()
+        .toLowerCase();
+      if (stored === 'ws' || stored === 'server') return 'server';
+      if (stored === 'firebase' && isFirebaseConfigured) return 'firebase';
+    } catch {
+      // Ignore storage or URL parse issues
+    }
+  }
+  if (isLocalBrowserHost() || !isNativeApkShell()) {
     return 'server';
   }
   if (isFirebaseConfigured) {
@@ -118,11 +156,23 @@ export function parseRoomCodeFromInput(raw: string | null | undefined): string |
 
 export function resolveActiveServerOrigin(): string {
   const builtIn = getBuiltInServerUrl();
-  if (builtIn) return builtIn;
+  if (builtIn) return builtIn.replace(/\/+$/, '');
   if (typeof window !== 'undefined' && !isNativeApkShell()) {
-    return window.location.origin;
+    return window.location.origin.replace(/\/+$/, '');
   }
   return '';
+}
+
+export function buildWebSocketUrl(serverOrigin: string): string {
+  const trimmed = serverOrigin.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^wss?:\/\//i.test(trimmed)) {
+    return `${trimmed}/ws`;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return `${trimmed.replace(/^http/i, 'ws')}/ws`;
+  }
+  return `ws://${trimmed}/ws`;
 }
 
 export function isPrivateDevPreviewOrigin(origin: string): boolean {
@@ -179,15 +229,12 @@ export function isShareablePublicOrigin(origin: string): boolean {
 export function buildInviteLink(
   shareBaseUrl: string,
   roomCode: string,
-  backendMode: OnlineBackendMode = 'server'
+  _backendMode: OnlineBackendMode = 'server'
 ): string {
   const cleanBase = shareBaseUrl.trim().replace(/\/+$/, '');
   const cleanCode = roomCode.trim().toUpperCase();
   if (!cleanBase || !cleanCode) return '';
-  if (backendMode === 'firebase') {
-    return `${cleanBase}/?room=${encodeURIComponent(cleanCode)}`;
-  }
-  return `${cleanBase}/join/${encodeURIComponent(cleanCode)}`;
+  return `${cleanBase}/?room=${encodeURIComponent(cleanCode)}`;
 }
 
 export function buildWhatsAppInviteMessage(
@@ -197,7 +244,7 @@ export function buildWhatsAppInviteMessage(
   const cleanCode = roomCode.trim().toUpperCase();
   const titleLine = 'Orbito 3D — Shifting-Orbit Strategy Board Game';
   const descLine =
-    'Join my private Orbito 3D match! Place a marble, hit Orbit to rotate the board counterclockwise, and align 4 in a row to win.';
+    'Join my Orbito 3D room! First friend plays as Opponent; up to 5 extra players can watch live as Guests.';
 
   if (inviteUrl && inviteUrl.trim()) {
     return [
@@ -242,21 +289,112 @@ export function formatHostLabel(origin: string): string {
   }
 }
 
+interface PersistedTabSession extends ActiveRoomSession {
+  tabId: string;
+  closedAt: number | null;
+}
+
+function getCurrentTabId(): string {
+  if (typeof window === 'undefined') return 'default';
+  try {
+    const existing = window.sessionStorage.getItem(TAB_ID_STORAGE_KEY);
+    if (existing) return existing;
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    window.sessionStorage.setItem(TAB_ID_STORAGE_KEY, generated);
+    return generated;
+  } catch {
+    return 'default';
+  }
+}
+
+function readTabSessionMap(): Record<string, PersistedTabSession> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(CLOSED_TAB_SESSIONS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PersistedTabSession>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const now = Date.now();
+    const fresh: Record<string, PersistedTabSession> = {};
+    for (const [key, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        typeof entry.code === 'string' &&
+        typeof entry.sessionToken === 'string' &&
+        typeof entry.nickname === 'string' &&
+        typeof entry.serverOrigin === 'string' &&
+        typeof entry.savedAt === 'number' &&
+        now - entry.savedAt <= ROOM_SESSION_MAX_AGE_MS
+      ) {
+        fresh[key] = entry;
+      }
+    }
+    return fresh;
+  } catch {
+    return {};
+  }
+}
+
+function writeTabSessionMap(map: Record<string, PersistedTabSession>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const keys = Object.keys(map);
+    if (keys.length === 0) {
+      window.localStorage.removeItem(CLOSED_TAB_SESSIONS_KEY);
+    } else {
+      window.localStorage.setItem(CLOSED_TAB_SESSIONS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore localStorage restrictions
+  }
+}
+
 export function saveActiveRoomSession(session: ActiveRoomSession): void {
   if (typeof window === 'undefined') return;
-  const payload = JSON.stringify({
-    ...session,
-    savedAt: Date.now(),
-  } satisfies ActiveRoomSession);
+  const tabId = getCurrentTabId();
+  const savedAt = Date.now();
+  const normalized: ActiveRoomSession = {
+    code: session.code,
+    sessionToken: session.sessionToken,
+    nickname: session.nickname,
+    serverOrigin: session.serverOrigin.replace(/\/+$/, ''),
+    savedAt,
+  };
+  const payload = JSON.stringify(normalized);
   try {
     window.sessionStorage.setItem(ROOM_SESSION_STORAGE_KEY, payload);
   } catch {
     // Ignore sessionStorage restrictions
   }
-  try {
-    window.localStorage.setItem(ROOM_SESSION_STORAGE_KEY, payload);
-  } catch {
-    // Ignore localStorage restrictions
+  const map = readTabSessionMap();
+  map[tabId] = {
+    ...normalized,
+    tabId,
+    closedAt: null,
+  };
+  writeTabSessionMap(map);
+  if (isNativeApkShell()) {
+    try {
+      window.localStorage.setItem(ROOM_SESSION_STORAGE_KEY, payload);
+    } catch {
+      // Ignore localStorage restrictions
+    }
+  }
+}
+
+export function markActiveRoomSessionClosed(): void {
+  if (typeof window === 'undefined') return;
+  const tabId = getCurrentTabId();
+  const map = readTabSessionMap();
+  if (map[tabId]) {
+    map[tabId] = {
+      ...map[tabId],
+      closedAt: Date.now(),
+    };
+    writeTabSessionMap(map);
   }
 }
 
@@ -264,11 +402,13 @@ export function loadActiveRoomSession(
   expectedServerOrigin: string
 ): ActiveRoomSession | null {
   if (typeof window === 'undefined') return null;
+  const normalizedExpected = expectedServerOrigin.replace(/\/+$/, '');
+  const now = Date.now();
+  const tabId = getCurrentTabId();
 
-  const tryRead = (storage: Storage): ActiveRoomSession | null => {
+  const parseValid = (raw: string | null): ActiveRoomSession | null => {
+    if (!raw) return null;
     try {
-      const raw = storage.getItem(ROOM_SESSION_STORAGE_KEY);
-      if (!raw) return null;
       const parsed = JSON.parse(raw) as Partial<ActiveRoomSession>;
       if (
         typeof parsed.code !== 'string' ||
@@ -280,16 +420,18 @@ export function loadActiveRoomSession(
       }
       if (
         typeof parsed.savedAt === 'number' &&
-        Date.now() - parsed.savedAt > ROOM_SESSION_MAX_AGE_MS
+        now - parsed.savedAt > ROOM_SESSION_MAX_AGE_MS
       ) {
         return null;
       }
-      if (parsed.serverOrigin !== expectedServerOrigin) return null;
+      if (parsed.serverOrigin.replace(/\/+$/, '') !== normalizedExpected) {
+        return null;
+      }
       return {
         code: parsed.code,
         sessionToken: parsed.sessionToken,
         nickname: parsed.nickname,
-        serverOrigin: parsed.serverOrigin,
+        serverOrigin: normalizedExpected,
         savedAt: parsed.savedAt,
       };
     } catch {
@@ -297,19 +439,107 @@ export function loadActiveRoomSession(
     }
   };
 
-  return tryRead(window.sessionStorage) ?? tryRead(window.localStorage);
+  // 1) Same-tab session (isolated per browser tab; survives page reload)
+  try {
+    const sameTab = parseValid(
+      window.sessionStorage.getItem(ROOM_SESSION_STORAGE_KEY)
+    );
+    if (sameTab) {
+      const map = readTabSessionMap();
+      if (map[tabId] && map[tabId].closedAt !== null) {
+        map[tabId] = { ...map[tabId], closedAt: null };
+        writeTabSessionMap(map);
+      }
+      return sameTab;
+    }
+  } catch {
+    // Ignore sessionStorage errors
+  }
+
+  // 2) Claim most recently closed-tab session matching this server origin (or any on native APK)
+  const nativeShell = isNativeApkShell();
+  const map = readTabSessionMap();
+  let candidate: PersistedTabSession | null = null;
+  for (const entry of Object.values(map)) {
+    if (entry.serverOrigin.replace(/\/+$/, '') !== normalizedExpected) continue;
+    if (!nativeShell && entry.closedAt === null) continue;
+    if (!candidate) {
+      candidate = entry;
+      continue;
+    }
+    const candTime = candidate.closedAt ?? candidate.savedAt ?? 0;
+    const entryTime = entry.closedAt ?? entry.savedAt ?? 0;
+    if (entryTime > candTime) {
+      candidate = entry;
+    }
+  }
+
+  if (candidate) {
+    delete map[candidate.tabId];
+    const claimed: PersistedTabSession = {
+      code: candidate.code,
+      sessionToken: candidate.sessionToken,
+      nickname: candidate.nickname,
+      serverOrigin: normalizedExpected,
+      savedAt: candidate.savedAt,
+      tabId,
+      closedAt: null,
+    };
+    map[tabId] = claimed;
+    writeTabSessionMap(map);
+    try {
+      window.sessionStorage.setItem(
+        ROOM_SESSION_STORAGE_KEY,
+        JSON.stringify({
+          code: claimed.code,
+          sessionToken: claimed.sessionToken,
+          nickname: claimed.nickname,
+          serverOrigin: claimed.serverOrigin,
+          savedAt: claimed.savedAt,
+        } satisfies ActiveRoomSession)
+      );
+    } catch {
+      // Ignore sessionStorage errors
+    }
+    return {
+      code: claimed.code,
+      sessionToken: claimed.sessionToken,
+      nickname: claimed.nickname,
+      serverOrigin: claimed.serverOrigin,
+      savedAt: claimed.savedAt,
+    };
+  }
+
+  // 3) Native APK fallback for direct localStorage key
+  if (nativeShell) {
+    try {
+      return parseValid(window.localStorage.getItem(ROOM_SESSION_STORAGE_KEY));
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
 }
 
 export function clearActiveRoomSession(): void {
   if (typeof window === 'undefined') return;
+  const tabId = getCurrentTabId();
   try {
     window.sessionStorage.removeItem(ROOM_SESSION_STORAGE_KEY);
   } catch {
     // Ignore sessionStorage errors
   }
-  try {
-    window.localStorage.removeItem(ROOM_SESSION_STORAGE_KEY);
-  } catch {
-    // Ignore localStorage errors
+  const map = readTabSessionMap();
+  if (map[tabId]) {
+    delete map[tabId];
+    writeTabSessionMap(map);
+  }
+  if (isNativeApkShell()) {
+    try {
+      window.localStorage.removeItem(ROOM_SESSION_STORAGE_KEY);
+    } catch {
+      // Ignore localStorage errors
+    }
   }
 }

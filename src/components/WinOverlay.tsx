@@ -78,14 +78,15 @@ export const WinOverlay: React.FC<WinOverlayProps> = ({
     outcome = winner === 'white' ? 'win' : 'loss';
   }
 
-  const coinsEarned = getMatchCoinReward(outcome);
+  const isOnlineViewer = mode === 'online' && !mySeat;
+  const coinsEarned = isOnlineViewer ? 0 : getMatchCoinReward(outcome);
 
   const myRematchReady =
     mode === 'online' && mySeat && onlineRoom?.players[mySeat]?.rematchReady;
   const oppSeat = mySeat === 'white' ? 'black' : 'white';
-  const oppPlayer = mode === 'online' ? onlineRoom?.players[oppSeat] : null;
+  const oppPlayer = mode === 'online' && mySeat ? onlineRoom?.players[oppSeat] : null;
   const oppRematchReady = Boolean(oppPlayer?.rematchReady);
-  const oppLeftOnline = mode === 'online' && onlineRoom && !oppPlayer;
+  const oppLeftOnline = mode === 'online' && mySeat && onlineRoom && !oppPlayer;
 
   return (
     <div className="pointer-events-auto fixed inset-0 z-30 flex items-center justify-center overflow-hidden bg-[#120B08]/80 p-5 animate-orbito-fade">
@@ -139,13 +140,25 @@ export const WinOverlay: React.FC<WinOverlayProps> = ({
           <span aria-hidden="true" className="text-[#E8C8A0]/30">
             ·
           </span>
-          <span className="inline-flex items-center gap-1 font-bold text-[#DDA35D] tabular-nums">
-            <Coins className="h-3.5 w-3.5" />
-            <span>+{coinsEarned} Coins</span>
-          </span>
+          {isOnlineViewer ? (
+            <span className="font-semibold text-[#DDA35D]">
+              Guest Mode ({onlineRoom?.viewerCount ?? 1}/{onlineRoom?.maxGuests ?? 5})
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 font-bold text-[#DDA35D] tabular-nums">
+              <Coins className="h-3.5 w-3.5" />
+              <span>+{coinsEarned} Coins</span>
+            </span>
+          )}
         </div>
 
-        {mode === 'online' && oppRematchReady && !myRematchReady && (
+        {isOnlineViewer && (
+          <p className="mt-4 rounded-2xl border border-[#E8C8A0]/12 bg-[#FAF3EA]/5 px-3 py-2 text-xs text-[#DFCBBB]">
+            Watching as a Guest — stay here if players start a rematch, or return to the menu.
+          </p>
+        )}
+
+        {mode === 'online' && !isOnlineViewer && oppRematchReady && !myRematchReady && (
           <div
             role="status"
             aria-live="polite"
@@ -165,25 +178,27 @@ export const WinOverlay: React.FC<WinOverlayProps> = ({
         )}
 
         <div className="mt-6 flex flex-col gap-3">
-          <button
-            type="button"
-            disabled={Boolean(myRematchReady || oppLeftOnline)}
-            onClick={onPlayAgain}
-            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#B8442C] to-[#D45D3E] py-3.5 text-sm font-bold tracking-wide text-[#FAF3EA] shadow-lg transition active:scale-95 disabled:opacity-50"
-          >
-            <RotateCcw className="h-4 w-4" />
-            <span>
-              {mode === 'online'
-                ? oppLeftOnline
-                  ? 'Room Closed'
-                  : myRematchReady
-                    ? 'Waiting (1/2)…'
-                    : oppRematchReady
-                      ? 'Accept Rematch'
-                      : 'Rematch'
-                : 'Play Again'}
-            </span>
-          </button>
+          {!isOnlineViewer && (
+            <button
+              type="button"
+              disabled={Boolean(myRematchReady || oppLeftOnline)}
+              onClick={onPlayAgain}
+              className="flex w-full items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-[#B8442C] to-[#D45D3E] py-3.5 text-sm font-bold tracking-wide text-[#FAF3EA] shadow-lg transition active:scale-95 disabled:opacity-50"
+            >
+              <RotateCcw className="h-4 w-4" />
+              <span>
+                {mode === 'online'
+                  ? oppLeftOnline
+                    ? 'Room Closed'
+                    : myRematchReady
+                      ? 'Waiting (1/2)…'
+                      : oppRematchReady
+                        ? 'Accept Rematch'
+                        : 'Rematch'
+                  : 'Play Again'}
+              </span>
+            </button>
+          )}
 
           <button
             type="button"

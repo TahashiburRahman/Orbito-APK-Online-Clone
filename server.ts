@@ -31,6 +31,7 @@ const ROOM_CODE_REGEX = /^[A-Z2-9]{6}$/;
 const ROOM_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 const DISCONNECTED_ROOM_TTL_MS = 15 * 60 * 1000;
 const WS_HEARTBEAT_INTERVAL_MS = 30_000;
+const MAX_GUESTS_PER_ROOM = 5;
 
 interface ServerPlayerSeat {
   nickname: string;
@@ -46,6 +47,7 @@ interface ServerRoom {
     white: ServerPlayerSeat | null;
     black: ServerPlayerSeat | null;
   };
+  spectators: Map<WebSocket, { nickname: string }>;
   game: OrbitoState;
   createdAt: number;
   lastActivityAt: number;
@@ -71,6 +73,7 @@ interface PersistedRoom {
 interface SocketContext {
   roomCode: string | null;
   seat: PlayerColor | null;
+  role: 'player' | 'spectator' | null;
 }
 
 interface QueueEntry {
@@ -184,6 +187,7 @@ function loadPersistedRooms(): void {
               }
             : null,
         },
+        spectators: new Map(),
         game: item.game,
         createdAt: item.createdAt ?? now,
         lastActivityAt: now,
@@ -217,13 +221,25 @@ function isPlaceholderUrl(raw: string | undefined): boolean {
   );
 }
 
-function resolvePublicShareBaseUrl(req?: express.Request): string {
-  const candidates = [process.env.PUBLIC_SERVER_URL, process.env.APP_URL];
-  for (const raw of candidates) {
-    if (raw && !isPlaceholderUrl(raw) && /^https?:\/\//i.test(raw.trim())) {
-      return raw.trim().replace(/\/+$/, '');
-    }
+function isPrivateDevPreviewUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    return new URL(raw.trim()).hostname.startsWith('ais-dev-');
+  } catch {
+    return false;
   }
+}
+
+function resolvePublicShareBaseUrl(req?: express.Request): string {
+  const explicitPublic = process.env.PUBLIC_SERVER_URL;
+  if (
+    explicitPublic &&
+    !isPlaceholderUrl(explicitPublic) &&
+    /^https?:\/\//i.test(explicitPublic.trim())
+  ) {
+    return explicitPublic.trim().replace(/\/+$/, '');
+  }
+
   if (req) {
     const xfProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
     const proto = xfProto || req.protocol || 'https';
@@ -231,6 +247,16 @@ function resolvePublicShareBaseUrl(req?: express.Request): string {
     if (host) {
       return `${proto}://${host}`.replace(/\/+$/, '');
     }
+  }
+
+  const appUrl = process.env.APP_URL;
+  if (
+    appUrl &&
+    !isPlaceholderUrl(appUrl) &&
+    !isPrivateDevPreviewUrl(appUrl) &&
+    /^https?:\/\//i.test(appUrl.trim())
+  ) {
+    return appUrl.trim().replace(/\/+$/, '');
   }
   return '';
 }
@@ -255,9 +281,14 @@ function isOriginAllowed(originHeader: string | undefined): boolean {
   if (
     originHeader === 'https://localhost' ||
     originHeader === 'http://localhost' ||
+    originHeader === 'http://127.0.0.1' ||
+    originHeader === 'https://127.0.0.1' ||
     originHeader === 'capacitor://localhost' ||
     originHeader.startsWith('http://localhost:') ||
-    originHeader.startsWith('http://127.0.0.1:')
+    originHeader.startsWith('https://localhost:') ||
+    originHeader.startsWith('http://127.0.0.1:') ||
+    originHeader.startsWith('https://127.0.0.1:') ||
+    originHeader.startsWith('http://[::1]:')
   ) {
     return true;
   }
@@ -335,6 +366,8 @@ function buildRoomSnapshot(room: ServerRoom): RoomSnapshot {
           }
         : null,
     },
+    viewerCount: room.spectators.size,
+    maxGuests: MAX_GUESTS_PER_ROOM,
     game: room.game,
   };
 }
@@ -353,6 +386,11 @@ function broadcastRoom(room: ServerRoom, exclude?: WebSocket): void {
   if (room.players.black?.socket && room.players.black.socket !== exclude) {
     sendToSocket(room.players.black.socket, msg);
   }
+  for (const spectatorWs of room.spectators.keys()) {
+    if (spectatorWs !== exclude) {
+      sendToSocket(spectatorWs, msg);
+    }
+  }
 }
 
 function broadcastNotice(room: ServerRoom, message: string, exclude?: WebSocket): void {
@@ -363,15 +401,29 @@ function broadcastNotice(room: ServerRoom, message: string, exclude?: WebSocket)
   if (room.players.black?.socket && room.players.black.socket !== exclude) {
     sendToSocket(room.players.black.socket, msg);
   }
+  for (const spectatorWs of room.spectators.keys()) {
+    if (spectatorWs !== exclude) {
+      sendToSocket(spectatorWs, msg);
+    }
+  }
 }
 
 function detachSocketFromCurrentRoom(ws: WebSocket, permanentLeave: boolean): void {
   const ctx = socketContexts.get(ws);
-  if (!ctx || !ctx.roomCode || !ctx.seat) return;
+  if (!ctx || !ctx.roomCode) return;
 
   const room = rooms.get(ctx.roomCode);
-  socketContexts.set(ws, { roomCode: null, seat: null });
+  socketContexts.set(ws, { roomCode: null, seat: null, role: null });
   if (!room) return;
+
+  if (ctx.role === 'spectator' || !ctx.seat) {
+    const removed = room.spectators.delete(ws);
+    if (removed) {
+      room.lastActivityAt = Date.now();
+      broadcastRoom(room, ws);
+    }
+    return;
+  }
 
   const seatObj = room.players[ctx.seat];
   if (!seatObj || seatObj.socket !== ws) return;
@@ -381,6 +433,15 @@ function detachSocketFromCurrentRoom(ws: WebSocket, permanentLeave: boolean): vo
     room.players[ctx.seat] = null;
     room.lastActivityAt = Date.now();
     if (!room.players.white && !room.players.black) {
+      broadcastNotice(room, `${leftName} left — room closed.`, ws);
+      for (const specWs of room.spectators.keys()) {
+        socketContexts.set(specWs, { roomCode: null, seat: null, role: null });
+        sendToSocket(specWs, {
+          type: 'room:error',
+          message: `Room ${room.code} no longer exists.`,
+        });
+      }
+      room.spectators.clear();
       rooms.delete(room.code);
       scheduleRoomPersist();
       return;
@@ -466,6 +527,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
           rematchReady: false,
         },
       },
+      spectators: new Map(),
       game: createInitialState(),
       createdAt: now,
       lastActivityAt: now,
@@ -473,14 +535,15 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     rooms.set(code, room);
     scheduleRoomPersist();
 
-    socketContexts.set(opponent.ws, { roomCode: code, seat: 'white' });
-    socketContexts.set(ws, { roomCode: code, seat: 'black' });
+    socketContexts.set(opponent.ws, { roomCode: code, seat: 'white', role: 'player' });
+    socketContexts.set(ws, { roomCode: code, seat: 'black', role: 'player' });
 
     const snapshot = buildRoomSnapshot(room);
     sendToSocket(opponent.ws, {
       type: 'room:joined',
       code,
       seat: 'white',
+      role: 'player',
       sessionToken: whiteToken,
       room: snapshot,
     });
@@ -488,6 +551,7 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       type: 'room:joined',
       code,
       seat: 'black',
+      role: 'player',
       sessionToken: blackToken,
       room: snapshot,
     });
@@ -514,17 +578,19 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         },
         black: null,
       },
+      spectators: new Map(),
       game: createInitialState(),
       createdAt: now,
       lastActivityAt: now,
     };
     rooms.set(code, room);
     scheduleRoomPersist();
-    socketContexts.set(ws, { roomCode: code, seat: 'white' });
+    socketContexts.set(ws, { roomCode: code, seat: 'white', role: 'player' });
     sendToSocket(ws, {
       type: 'room:joined',
       code,
       seat: 'white',
+      role: 'player',
       sessionToken: token,
       room: buildRoomSnapshot(room),
     });
@@ -550,52 +616,147 @@ function handleMessage(ws: WebSocket, rawText: string): void {
       return;
     }
 
+    const currentCtx = socketContexts.get(ws);
     const token = typeof msg.sessionToken === 'string' ? msg.sessionToken : '';
     if (token) {
       for (const seatKey of ['white', 'black'] as const) {
         const existing = room.players[seatKey];
         if (existing && existing.sessionToken === token) {
-          detachSocketFromCurrentRoom(ws, true);
-          if (existing.socket && existing.socket !== ws) {
-            socketContexts.set(existing.socket, { roomCode: null, seat: null });
-            try {
-              existing.socket.close(1000, 'Reconnected from another connection');
-            } catch {
-              // ignore close failure
+          const alreadySeatedHere =
+            currentCtx?.roomCode === cleanCode &&
+            currentCtx.seat === seatKey &&
+            existing.socket === ws;
+
+          if (!alreadySeatedHere) {
+            if (currentCtx?.roomCode) {
+              detachSocketFromCurrentRoom(ws, true);
+              if (!rooms.has(cleanCode)) {
+                sendToSocket(ws, {
+                  type: 'room:error',
+                  message: `Room ${cleanCode} was not found or has closed.`,
+                });
+                return;
+              }
+            }
+            if (existing.socket && existing.socket !== ws) {
+              socketContexts.set(existing.socket, {
+                roomCode: null,
+                seat: null,
+                role: null,
+              });
+              try {
+                existing.socket.close(1000, 'Reconnected from another connection');
+              } catch {
+                // ignore close failure
+              }
             }
           }
+
           existing.socket = ws;
           existing.connected = true;
           room.lastActivityAt = Date.now();
           scheduleRoomPersist();
-          socketContexts.set(ws, { roomCode: cleanCode, seat: seatKey });
+          socketContexts.set(ws, { roomCode: cleanCode, seat: seatKey, role: 'player' });
           sendToSocket(ws, {
             type: 'room:joined',
             code: cleanCode,
             seat: seatKey,
+            role: 'player',
             sessionToken: token,
             room: buildRoomSnapshot(room),
           });
-          broadcastNotice(room, `${existing.nickname} reconnected.`, ws);
-          broadcastRoom(room, ws);
+          if (!alreadySeatedHere) {
+            broadcastNotice(room, `${existing.nickname} reconnected.`, ws);
+            broadcastRoom(room, ws);
+          }
           return;
         }
       }
+    }
+
+    // Handle double room:join from a socket already seated in this exact room
+    if (
+      currentCtx?.roomCode === cleanCode &&
+      currentCtx.seat &&
+      room.players[currentCtx.seat]?.socket === ws
+    ) {
+      const existingSeat = room.players[currentCtx.seat]!;
+      existingSeat.connected = true;
+      room.lastActivityAt = Date.now();
+      sendToSocket(ws, {
+        type: 'room:joined',
+        code: cleanCode,
+        seat: currentCtx.seat,
+        role: 'player',
+        sessionToken: existingSeat.sessionToken,
+        room: buildRoomSnapshot(room),
+      });
+      return;
+    }
+
+    // Handle double room:join from a socket already watching as spectator
+    if (
+      currentCtx?.roomCode === cleanCode &&
+      currentCtx.role === 'spectator' &&
+      room.spectators.has(ws)
+    ) {
+      room.lastActivityAt = Date.now();
+      sendToSocket(ws, {
+        type: 'room:joined',
+        code: cleanCode,
+        seat: null,
+        role: 'spectator',
+        sessionToken: '',
+        room: buildRoomSnapshot(room),
+      });
+      return;
     }
 
     let openSeat: PlayerColor | null = null;
     if (!room.players.black) openSeat = 'black';
     else if (!room.players.white) openSeat = 'white';
 
+    if (currentCtx?.roomCode) {
+      detachSocketFromCurrentRoom(ws, true);
+      if (!rooms.has(cleanCode)) {
+        sendToSocket(ws, {
+          type: 'room:error',
+          message: `Room ${cleanCode} was not found or has closed.`,
+        });
+        return;
+      }
+    }
+
+    // If both seats are taken, allow up to MAX_GUESTS_PER_ROOM guests as viewers
     if (!openSeat) {
+      if (room.spectators.size >= MAX_GUESTS_PER_ROOM) {
+        sendToSocket(ws, {
+          type: 'room:error',
+          message: `Room ${cleanCode} is full (2/2 players and ${MAX_GUESTS_PER_ROOM}/${MAX_GUESTS_PER_ROOM} guests).`,
+        });
+        return;
+      }
+      const viewerName = sanitizeNickname(msg.nickname, 'Guest');
+      room.spectators.set(ws, { nickname: viewerName });
+      room.lastActivityAt = Date.now();
+      socketContexts.set(ws, { roomCode: cleanCode, seat: null, role: 'spectator' });
       sendToSocket(ws, {
-        type: 'room:error',
-        message: `Room ${cleanCode} already has 2 players.`,
+        type: 'room:joined',
+        code: cleanCode,
+        seat: null,
+        role: 'spectator',
+        sessionToken: '',
+        room: buildRoomSnapshot(room),
       });
+      broadcastNotice(
+        room,
+        `${viewerName} joined as Guest (${room.spectators.size}/${MAX_GUESTS_PER_ROOM}).`,
+        ws
+      );
+      broadcastRoom(room, ws);
       return;
     }
 
-    detachSocketFromCurrentRoom(ws, true);
     const newToken = generateSessionToken();
     const nickname = sanitizeNickname(
       msg.nickname,
@@ -610,12 +771,13 @@ function handleMessage(ws: WebSocket, rawText: string): void {
     };
     room.lastActivityAt = Date.now();
     scheduleRoomPersist();
-    socketContexts.set(ws, { roomCode: cleanCode, seat: openSeat });
+    socketContexts.set(ws, { roomCode: cleanCode, seat: openSeat, role: 'player' });
 
     sendToSocket(ws, {
       type: 'room:joined',
       code: cleanCode,
       seat: openSeat,
+      role: 'player',
       sessionToken: newToken,
       room: buildRoomSnapshot(room),
     });
@@ -626,13 +788,31 @@ function handleMessage(ws: WebSocket, rawText: string): void {
 
   if (msg.type === 'room:leave') {
     removeFromMatchmakingQueue(ws);
-    detachSocketFromCurrentRoom(ws, true);
+    const ctxForLeave = socketContexts.get(ws);
+    const leaveCode =
+      typeof msg.code === 'string' ? msg.code.trim().toUpperCase() : '';
+    if (!leaveCode || !ctxForLeave?.roomCode || ctxForLeave.roomCode === leaveCode) {
+      detachSocketFromCurrentRoom(ws, true);
+    }
     return;
   }
 
   const ctx = socketContexts.get(ws);
-  if (!ctx || !ctx.roomCode || !ctx.seat) {
+  if (!ctx || !ctx.roomCode) {
     sendToSocket(ws, { type: 'room:error', message: 'You are not in an active room.' });
+    return;
+  }
+  if (!ctx.seat || ctx.role !== 'player') {
+    sendToSocket(ws, { type: 'room:error', message: 'Viewers cannot control pieces.' });
+    return;
+  }
+
+  const msgCode =
+    'code' in msg && typeof msg.code === 'string'
+      ? msg.code.trim().toUpperCase()
+      : '';
+  if (!msgCode || ctx.roomCode !== msgCode) {
+    sendToSocket(ws, { type: 'room:error', message: 'Room code mismatch.' });
     return;
   }
 
@@ -741,11 +921,13 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         socketContexts.set(room.players.white.socket, {
           roomCode: room.code,
           seat: 'white',
+          role: 'player',
         });
         sendToSocket(room.players.white.socket, {
           type: 'room:joined',
           code: room.code,
           seat: 'white',
+          role: 'player',
           sessionToken: room.players.white.sessionToken,
           room: buildRoomSnapshot(room),
         });
@@ -754,15 +936,18 @@ function handleMessage(ws: WebSocket, rawText: string): void {
         socketContexts.set(room.players.black.socket, {
           roomCode: room.code,
           seat: 'black',
+          role: 'player',
         });
         sendToSocket(room.players.black.socket, {
           type: 'room:joined',
           code: room.code,
           seat: 'black',
+          role: 'player',
           sessionToken: room.players.black.sessionToken,
           room: buildRoomSnapshot(room),
         });
       }
+      broadcastRoom(room);
       broadcastNotice(room, 'Rematch started — colors swapped!');
     } else {
       if (!alreadyReady) {
@@ -826,8 +1011,8 @@ function renderJoinFallbackHtml(options: {
     statusMessage = `Room ${safeCode} is not currently open or has expired. Ask your friend to send a fresh invite.`;
     badgeTone = '#FF8A8A';
   } else if (roomFull) {
-    badgeLabel = 'Room Full (2/2)';
-    statusMessage = `Room ${safeCode} already has two players inside.`;
+    badgeLabel = 'Match Live (2/2) · Guest Seats Open';
+    statusMessage = `Room ${safeCode} already has 2 players — open it to watch live as a Guest (up to ${MAX_GUESTS_PER_ROOM} guests).`;
     badgeTone = '#DDA35D';
   } else if (hostNickname) {
     badgeLabel = 'Waiting for Opponent';
@@ -1142,7 +1327,9 @@ setInterval(() => {
   let removed = false;
   for (const [code, room] of rooms.entries()) {
     const anyConnected =
-      Boolean(room.players.white?.connected) || Boolean(room.players.black?.connected);
+      Boolean(room.players.white?.connected) ||
+      Boolean(room.players.black?.connected) ||
+      room.spectators.size > 0;
     const age = now - room.lastActivityAt;
     if ((!anyConnected && age > DISCONNECTED_ROOM_TTL_MS) || age > ROOM_IDLE_TTL_MS) {
       rooms.delete(code);
@@ -1245,6 +1432,8 @@ async function startServer() {
       status: snapshot.status,
       hostNickname,
       openSeats,
+      viewerCount: room.spectators.size,
+      maxGuests: MAX_GUESTS_PER_ROOM,
     });
   });
 
@@ -1332,7 +1521,7 @@ async function startServer() {
   });
 
   wss.on('connection', (ws) => {
-    socketContexts.set(ws, { roomCode: null, seat: null });
+    socketContexts.set(ws, { roomCode: null, seat: null, role: null });
     socketAlive.set(ws, true);
 
     ws.on('pong', () => {

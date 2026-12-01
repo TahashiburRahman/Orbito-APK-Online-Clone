@@ -154,6 +154,7 @@ service cloud.firestore {
           'guestUid',
           'white',
           'black',
+          'guests',
           'game',
           'createdAt',
           'updatedAt'
@@ -165,6 +166,11 @@ service cloud.firestore {
         (data.guestUid == null || isValidId(data.guestUid)) &&
         isValidPlayerSeat(data.white) &&
         (data.black == null || isValidPlayerSeat(data.black)) &&
+        (!('guests' in data) || (
+          data.guests is list &&
+          data.guests.size() <= 5 &&
+          (data.guests.size() == 0 || isValidId(data.guests[0]))
+        )) &&
         isValidGame(data.game) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -201,17 +207,13 @@ service cloud.firestore {
     }
 
     match /rooms/{roomCode} {
-      allow get: if isSignedIn() && isGuestOrVerified() && isValidRoomCode(roomCode) && (
-        resource == null ||
-        existing().hostUid == request.auth.uid ||
-        existing().guestUid == request.auth.uid ||
-        existing().status == 'waiting'
-      );
+      allow get: if isSignedIn() && isGuestOrVerified() && isValidRoomCode(roomCode);
 
       allow list: if false;
 
       allow create: if isSignedIn() && isGuestOrVerified() && isValidRoomCode(roomCode) &&
         isValidRoom(incoming(), roomCode) &&
+        (!('guests' in incoming()) || (incoming().guests is list && incoming().guests.size() == 0)) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         isFreshInitialGame(incoming().game) && (
@@ -342,6 +344,37 @@ service cloud.firestore {
             incoming().black.rematchReady == false &&
             isFreshInitialGame(incoming().game) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['status', 'white', 'black', 'game', 'updatedAt'])
+          ) ||
+          // Action 6: Guest joins or leaves watching list (up to 5 guests per match)
+          (
+            existing().status in ['playing', 'finished'] &&
+            existing().black != null &&
+            request.auth.uid != existing().white.uid &&
+            request.auth.uid != existing().black.uid &&
+            'guests' in incoming() &&
+            incoming().guests is list &&
+            incoming().guests.size() <= 5 &&
+            (
+              (
+                (!('guests' in existing()) && incoming().guests.size() == 1 && incoming().guests[0] == request.auth.uid) ||
+                (
+                  'guests' in existing() &&
+                  !(request.auth.uid in existing().guests) &&
+                  existing().guests.size() < 5 &&
+                  incoming().guests.size() == existing().guests.size() + 1 &&
+                  incoming().guests.hasAll(existing().guests) &&
+                  request.auth.uid in incoming().guests
+                )
+              ) ||
+              (
+                'guests' in existing() &&
+                request.auth.uid in existing().guests &&
+                !(request.auth.uid in incoming().guests) &&
+                incoming().guests.size() == existing().guests.size() - 1 &&
+                existing().guests.hasAll(incoming().guests)
+              )
+            ) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['guests', 'updatedAt'])
           )
         );
 

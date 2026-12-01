@@ -160,22 +160,28 @@ export default function App() {
     if (online.room && initialRoomCode === online.room.code) {
       setInitialRoomCode(null);
     }
-    if (online.room && online.room.status === 'playing') {
+    const shouldEnterMatch =
+      online.room &&
+      (online.room.status === 'playing' ||
+        (online.room.status === 'finished' && online.mySeat === null));
+
+    if (shouldEnterMatch && online.room) {
       const prev = prevOnlineStateRef.current;
       const curCode = online.room.code;
+      const curStatus = online.room.status;
       const curSeq = online.room.game.actionSeq;
       const isNewMatch =
         !prev ||
         prev.code !== curCode ||
-        prev.status !== 'playing' ||
+        prev.status !== curStatus ||
         (curSeq === 0 && prev.seq > 0);
 
-      prevOnlineStateRef.current = { code: curCode, status: 'playing', seq: curSeq };
+      prevOnlineStateRef.current = { code: curCode, status: curStatus, seq: curSeq };
 
       if (isNewMatch) {
         clearMatchTimers();
         setMode('online');
-        setShowWinModal(false);
+        setShowWinModal(curStatus === 'finished');
         setIsPaused(false);
         setIsAnimating(false);
         setActionMode('place');
@@ -196,7 +202,7 @@ export default function App() {
         setScreen('title');
       }
     }
-  }, [online.room, initialRoomCode, mode, screen, clearMatchTimers]);
+  }, [online.room, online.mySeat, initialRoomCode, mode, screen, clearMatchTimers]);
 
   useEffect(() => {
     if (screen !== 'playing') {
@@ -269,6 +275,7 @@ export default function App() {
   useEffect(() => {
     const winner = activeGameState.winner;
     if (screen !== 'playing' || winner === null) return;
+    if (mode === 'online' && !online.mySeat) return;
 
     const matchKey =
       mode === 'online' && online.room

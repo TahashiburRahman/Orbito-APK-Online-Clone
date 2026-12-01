@@ -34,6 +34,7 @@ import {
   buildInviteLink,
   buildWhatsAppInviteMessage,
   buildWhatsAppShareHref,
+  isPrivateDevPreviewOrigin,
   isValidRoomCode,
   parseRoomCodeFromInput,
 } from '../utils/serverConfig.ts';
@@ -86,6 +87,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   }>({ state: 'idle', message: null });
   const [inviteRetryTick, setInviteRetryTick] = useState(0);
   const autoJoinedCodeRef = useRef<string | null>(null);
+  const prevFirebaseUidRef = useRef<string | null>(online.firebaseUser?.uid ?? null);
 
   const levelInfo = getLevelInfo(profile.xp);
 
@@ -109,6 +111,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     firebaseUser,
     authLoading,
   } = online;
+
+  useEffect(() => {
+    const nextUid = firebaseUser?.uid ?? null;
+    if (nextUid && nextUid !== prevFirebaseUidRef.current && !firebaseUser?.isAnonymous) {
+      autoJoinedCodeRef.current = null;
+    }
+    prevFirebaseUidRef.current = nextUid;
+  }, [firebaseUser]);
+
   useEffect(() => {
     if (!initialRoomCode) return;
     if (onlineRoomSnapshot) return;
@@ -141,20 +152,27 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
         return;
       }
 
-      if ((lookup.openSeats ?? 0) === 0) {
+      const hostLabel = lookup.hostNickname
+        ? `hosted by ${lookup.hostNickname}`
+        : 'ready';
+      const openSeats = lookup.openSeats ?? 0;
+      const viewerCount = lookup.viewerCount ?? 0;
+      const maxGuests = lookup.maxGuests ?? 5;
+
+      if (openSeats === 0 && viewerCount >= maxGuests) {
         setInviteStatus({
           state: 'error',
-          message: `Room ${initialRoomCode} already has 2 players.`,
+          message: `Room ${initialRoomCode} is full (2/2 players and ${maxGuests}/${maxGuests} guests).`,
         });
         return;
       }
 
-      const hostLabel = lookup.hostNickname
-        ? `hosted by ${lookup.hostNickname}`
-        : 'ready';
       setInviteStatus({
         state: 'joining',
-        message: `Room ${initialRoomCode} (${hostLabel}) — joining match…`,
+        message:
+          openSeats === 0
+            ? `Room ${initialRoomCode} already has 2 players — joining as Guest (${viewerCount + 1}/${maxGuests})…`
+            : `Room ${initialRoomCode} (${hostLabel}) — joining as Opponent…`,
       });
       joinRoom(initialRoomCode, profile.username);
     });
@@ -208,9 +226,8 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   );
 
   const shareBase = online.shareBaseUrl;
-  const canSharePublicInvite = online.canSharePublicInvite;
   const shareUrl =
-    activeRoom && shareBase && canSharePublicInvite
+    activeRoom && shareBase
       ? buildInviteLink(shareBase, activeRoom.code, online.backendMode)
       : '';
   const whatsAppMessage = activeRoom
@@ -240,15 +257,16 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   const handleCopyLink = async () => {
     if (!activeRoom) return;
     const textToCopy =
+      shareUrl ||
       whatsAppMessage ||
-      buildWhatsAppInviteMessage(activeRoom.code, shareUrl || undefined);
+      buildWhatsAppInviteMessage(activeRoom.code);
     onTapFeedback();
     try {
       await navigator.clipboard.writeText(textToCopy);
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1800);
     } catch {
-      onOfflineToast(`Clipboard blocked — share code ${activeRoom.code} manually.`);
+      onOfflineToast(`Clipboard blocked — copy link ${shareUrl || activeRoom.code} manually.`);
     }
   };
 
@@ -277,7 +295,16 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
       }
     }
     if (!navigator.share) {
-      void handleCopyLink();
+      if (!activeRoom) return;
+      const fallbackText =
+        whatsAppMessage || buildWhatsAppInviteMessage(activeRoom.code, shareUrl);
+      try {
+        await navigator.clipboard.writeText(fallbackText);
+        setCopiedLink(true);
+        window.setTimeout(() => setCopiedLink(false), 1800);
+      } catch {
+        void handleCopyLink();
+      }
       return;
     }
     try {
@@ -653,8 +680,18 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
               </div>
 
               {shareUrl ? (
-                <div className="truncate rounded-xl border border-[#E8C8A0]/10 bg-[#140D0A]/65 px-3 py-1.5 font-mono text-[10px] text-[#DFCBBB]">
-                  {shareUrl}
+                <div className="space-y-1.5">
+                  <div className="truncate rounded-xl border border-[#E8C8A0]/10 bg-[#140D0A]/65 px-3 py-1.5 font-mono text-[10px] text-[#DFCBBB]">
+                    {shareUrl}
+                  </div>
+                  {isPrivateDevPreviewOrigin(shareUrl) && (
+                    <div className="rounded-xl border border-[#DDA35D]/35 bg-[#DDA35D]/10 px-3 py-2 text-[11px] leading-snug text-[#F2D9BD]">
+                      Private Dev Link (<span className="font-mono">ais-dev-</span>): test in
+                      another tab on this browser. External phone browsers get Google 403 on{' '}
+                      <span className="font-mono">ais-dev-</span> — Share/Publish the app in AI
+                      Studio and open the public URL to invite another device.
+                    </div>
+                  )}
                 </div>
               ) : (
                 <p className="text-center text-[11px] leading-relaxed text-[#B8A394]">
@@ -662,7 +699,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   <span className="font-mono font-semibold text-[#FAF3EA]">
                     {activeRoom.code}
                   </span>{' '}
-                  — friends can join immediately as a Guest in Orbito 3D (APK link:{' '}
+                  — 1st friend joins as Opponent; up to 5 others can watch as Guests (APK:{' '}
                   <span className="font-mono text-[#DFCBBB]">
                     orbito://join/{activeRoom.code}
                   </span>
@@ -676,7 +713,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                     ? 'Free Cloud Server'
                     : 'Online Match Server'}
                 </span>
-                <span className="text-[#7FD199]">Ready</span>
+                <span className="text-[#7FD199]">
+                  {online.connectionState === 'connected'
+                    ? 'Connected'
+                    : online.connectionState === 'reconnecting'
+                      ? 'Reconnecting…'
+                      : online.connectionState === 'connecting'
+                        ? 'Connecting…'
+                        : 'Ready'}
+                </span>
               </div>
 
               <div className="flex items-center justify-between rounded-xl border border-[#E8C8A0]/10 bg-[#FAF3EA]/5 px-3 py-2 text-xs">
@@ -1005,38 +1050,40 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </button>
               </div>
 
-              {inviteStatus.state !== 'idle' && inviteStatus.message && (
-                <div
-                  role={inviteStatus.state === 'error' ? 'alert' : 'status'}
-                  className={`rounded-xl border px-3 py-2.5 text-xs ${
-                    inviteStatus.state === 'error'
-                      ? 'border-[#E05252]/45 bg-[#E05252]/12 text-[#FF9D9D]'
-                      : 'border-[#DDA35D]/40 bg-[#DDA35D]/12 text-[#F2D9BD]'
-                  }`}
-                >
-                  <div className="flex items-start gap-2">
-                    {inviteStatus.state === 'error' ? (
-                      <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#FF8A8A]" />
-                    ) : (
-                      <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[#DDA35D]" />
-                    )}
-                    <div className="flex-1 leading-relaxed">{inviteStatus.message}</div>
-                    {inviteStatus.state === 'error' && initialRoomCode && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onTapFeedback();
-                          autoJoinedCodeRef.current = null;
-                          setInviteRetryTick((n) => n + 1);
-                        }}
-                        className="shrink-0 rounded-lg border border-[#E05252]/40 bg-[#E05252]/20 px-2.5 py-1 text-[11px] font-semibold text-[#FAF3EA] transition active:scale-95"
-                      >
-                        Retry
-                      </button>
-                    )}
+              {inviteStatus.state !== 'idle' &&
+                inviteStatus.message &&
+                !(inviteStatus.state === 'error' && online.error) && (
+                  <div
+                    role={inviteStatus.state === 'error' ? 'alert' : 'status'}
+                    className={`rounded-xl border px-3 py-2.5 text-xs ${
+                      inviteStatus.state === 'error'
+                        ? 'border-[#E05252]/45 bg-[#E05252]/12 text-[#FF9D9D]'
+                        : 'border-[#DDA35D]/40 bg-[#DDA35D]/12 text-[#F2D9BD]'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2">
+                      {inviteStatus.state === 'error' ? (
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[#FF8A8A]" />
+                      ) : (
+                        <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-[#DDA35D]" />
+                      )}
+                      <div className="flex-1 leading-relaxed">{inviteStatus.message}</div>
+                      {inviteStatus.state === 'error' && initialRoomCode && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onTapFeedback();
+                            autoJoinedCodeRef.current = null;
+                            setInviteRetryTick((n) => n + 1);
+                          }}
+                          className="shrink-0 rounded-lg border border-[#E05252]/40 bg-[#E05252]/20 px-2.5 py-1 text-[11px] font-semibold text-[#FAF3EA] transition active:scale-95"
+                        >
+                          Retry
+                        </button>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                )}
 
               {online.error && (
                 <div
@@ -1051,6 +1098,20 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         {online.error}
                       </p>
                     </div>
+                    {initialRoomCode && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onTapFeedback();
+                          online.clearError();
+                          autoJoinedCodeRef.current = null;
+                          setInviteRetryTick((n) => n + 1);
+                        }}
+                        className="shrink-0 rounded-lg border border-[#E05252]/40 bg-[#E05252]/20 px-2.5 py-1 text-[11px] font-semibold text-[#FAF3EA] transition active:scale-95"
+                      >
+                        Retry
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1068,16 +1129,22 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                     <p className="font-semibold text-[#FAF3EA]">
                       {online.firebaseUser && !online.firebaseUser.isAnonymous
                         ? 'Google ID Connected'
-                        : 'Guest Play Ready'}
+                        : online.error && /Anonymous Auth|operation-not-allowed/i.test(online.error)
+                          ? 'Google ID Required'
+                          : 'Guest Play Ready'}
                     </p>
                     <p className="truncate text-[11px] text-[#DFCBBB]">
                       {online.firebaseUser
                         ? online.firebaseUser.isAnonymous
                           ? `${online.firebaseUser.guestId || 'Guest ID'} — invite or join without an account`
                           : `${online.firebaseUser.email || online.firebaseUser.displayName}`
-                        : initialRoomCode
-                          ? `Auto-joining Room ${initialRoomCode} as Guest…`
-                          : 'Create & share invites instantly as Guest or Google ID'}
+                        : online.error && /Anonymous Auth|operation-not-allowed/i.test(online.error)
+                          ? initialRoomCode
+                            ? `Tap Google ID to connect & join Room ${initialRoomCode}`
+                            : 'Tap Google ID or enable Anonymous Auth in Firebase'
+                          : initialRoomCode
+                            ? `Auto-joining Room ${initialRoomCode}…`
+                            : 'Create & share invites instantly as Guest or Google ID'}
                     </p>
                   </div>
                   {(!online.firebaseUser || online.firebaseUser.isAnonymous) && (
@@ -1095,8 +1162,16 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               ) : (
                 <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
-                  <span>Online Match Server</span>
-                  <span className="text-[#7FD199]">Auto-connected</span>
+                  <span>Online Match Server (WebSocket)</span>
+                  <span className="text-[#7FD199]">
+                    {online.connectionState === 'connected'
+                      ? 'Connected'
+                      : online.connectionState === 'reconnecting'
+                        ? 'Reconnecting…'
+                        : online.connectionState === 'connecting'
+                          ? 'Connecting…'
+                          : 'Ready'}
+                  </span>
                 </div>
               )}
 

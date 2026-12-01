@@ -40,6 +40,7 @@ import type { RoomLookupResponse, RoomSnapshot } from './roomTypes.ts';
 
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MATCHMAKING_STALE_MS = 2 * 60 * 1000;
+const MAX_GUESTS_PER_ROOM = 5;
 
 export interface FirestorePlayerSeat {
   uid: string;
@@ -70,6 +71,7 @@ export interface FirestoreRoomDoc {
   guestUid: string | null;
   white: FirestorePlayerSeat;
   black: FirestorePlayerSeat | null;
+  guests?: string[];
   game: FirestoreGameDoc;
   createdAt?: Timestamp;
   updatedAt?: Timestamp;
@@ -193,6 +195,8 @@ export function firestoreRoomToSnapshot(data: FirestoreRoomDoc): RoomSnapshot {
           }
         : null,
     },
+    viewerCount: Array.isArray(data.guests) ? data.guests.length : 0,
+    maxGuests: MAX_GUESTS_PER_ROOM,
     game: firestoreGameToOrbitoState(data.game),
   };
 }
@@ -207,7 +211,7 @@ function requireSignedInUid(): { uid: string } {
       'Please sign in with Google first to play on the Firebase Mini Server.'
     );
   }
-  if (!user.emailVerified) {
+  if (!user.isAnonymous && !user.emailVerified) {
     throw new UserFacingRoomError(
       'Your Google account email must be verified to join Firebase rooms.'
     );
@@ -249,6 +253,7 @@ export async function firebaseLookupRoom(
     const isParticipant =
       data.white.uid === user.uid || data.black?.uid === user.uid;
     const openSeats = data.black === null ? 1 : 0;
+    const viewerCount = Array.isArray(data.guests) ? data.guests.length : 0;
 
     if (!isParticipant && openSeats === 0) {
       return {
@@ -257,7 +262,8 @@ export async function firebaseLookupRoom(
         status: data.status,
         hostNickname: data.white.nickname,
         openSeats: 0,
-        reason: `Room ${cleanCode} already has 2 players.`,
+        viewerCount,
+        maxGuests: MAX_GUESTS_PER_ROOM,
       };
     }
 
@@ -267,6 +273,8 @@ export async function firebaseLookupRoom(
       status: data.status,
       hostNickname: data.white.nickname,
       openSeats,
+      viewerCount,
+      maxGuests: MAX_GUESTS_PER_ROOM,
     };
   } catch (err) {
     if (isPermissionDeniedError(err)) {
@@ -324,6 +332,7 @@ export async function firebaseCreateRoom(rawNickname: string): Promise<{
             rematchReady: false,
           },
           black: null,
+          guests: [],
           game: initialGame,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -356,7 +365,7 @@ export async function firebaseJoinRoom(
   rawNickname: string
 ): Promise<{
   code: string;
-  seat: PlayerColor;
+  seat: PlayerColor | null;
   room: RoomSnapshot;
 }> {
   const { uid } = requireSignedInUid();
@@ -423,7 +432,29 @@ export async function firebaseJoinRoom(
       }
 
       if (data.status !== 'waiting' || data.black !== null || data.guestUid !== null) {
-        throw new UserFacingRoomError(`Room ${cleanCode} already has 2 players.`);
+        const currentGuests = Array.isArray(data.guests) ? data.guests : [];
+        if (currentGuests.includes(uid)) {
+          return {
+            code: cleanCode,
+            seat: null,
+            room: firestoreRoomToSnapshot(data),
+          };
+        }
+        if (currentGuests.length >= MAX_GUESTS_PER_ROOM) {
+          throw new UserFacingRoomError(
+            `Room ${cleanCode} is full (2/2 players and ${MAX_GUESTS_PER_ROOM}/${MAX_GUESTS_PER_ROOM} guests).`
+          );
+        }
+        const nextGuests = [...currentGuests, uid];
+        tx.update(roomRef, {
+          guests: nextGuests,
+          updatedAt: serverTimestamp(),
+        });
+        return {
+          code: cleanCode,
+          seat: null,
+          room: firestoreRoomToSnapshot({ ...data, guests: nextGuests }),
+        };
       }
 
       const nextBlack: FirestorePlayerSeat = {
@@ -544,6 +575,7 @@ export async function firebaseJoinOrQueueMatchmaking(
             guestUid: uid,
             white: whiteSeat,
             black: blackSeat,
+            guests: [],
             game: initialGame,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -919,6 +951,11 @@ export async function firebaseLeaveRoom(code: string): Promise<void> {
       } else if (data.black && data.black.uid === uid && data.black.connected) {
         await updateDoc(roomRef, {
           black: { ...data.black, connected: false },
+          updatedAt: serverTimestamp(),
+        });
+      } else if (Array.isArray(data.guests) && data.guests.includes(uid)) {
+        await updateDoc(roomRef, {
+          guests: data.guests.filter((id) => id !== uid),
           updatedAt: serverTimestamp(),
         });
       }

@@ -13,6 +13,8 @@ export interface RoomSnapshot {
     white: PlayerSeatView | null;
     black: PlayerSeatView | null;
   };
+  viewerCount?: number;
+  maxGuests?: number;
   game: OrbitoState;
 }
 
@@ -37,7 +39,8 @@ export type ServerToClientMessage =
   | {
       type: 'room:joined';
       code: string;
-      seat: PlayerColor;
+      seat: PlayerColor | null;
+      role?: 'player' | 'spectator';
       sessionToken: string;
       room: RoomSnapshot;
     }
@@ -69,6 +72,8 @@ export interface RoomLookupResponse {
   status?: 'waiting' | 'playing' | 'finished';
   hostNickname?: string | null;
   openSeats?: number;
+  viewerCount?: number;
+  maxGuests?: number;
   reason?: string;
 }
 
