@@ -290,7 +290,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <span className="text-[11px] font-medium text-[#7FD199]">
                   {backendMode === 'firebase' && firebaseAvailable
                     ? 'Free Cloud Server'
-                    : 'Auto-Connected'}
+                    : 'Shared Match Server'}
                 </span>
               </div>
 
@@ -317,8 +317,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate text-[#B8A394]">
                         {firebaseUser?.guestId
-                          ? `${firebaseUser.guestId} (No account needed)`
-                          : 'Guest Play Ready (No account needed)'}
+                          ? `${firebaseUser.guestId} (No login needed)`
+                          : 'Guest Play · No login required'}
                       </span>
                       <button
                         type="button"
@@ -332,7 +332,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </div>
               ) : (
                 <p className="text-[11px] leading-snug text-[#B8A394]">
-                  Connected automatically to the Orbito multiplayer server.
+                  No login required — Browser &amp; Android APK share the same live Orbito server.
                 </p>
               )}
             </div>

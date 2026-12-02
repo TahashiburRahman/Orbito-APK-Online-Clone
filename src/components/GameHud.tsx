@@ -310,6 +310,11 @@ export const GameHud: React.FC<GameHudProps> = ({
     try {
       await navigator.clipboard.writeText(textToCopy);
       setCopiedLink(true);
+      onToast?.(
+        inviteUrl
+          ? 'Invite link copied!'
+          : `Room ${onlineRoom.code} invite copied — share the code with friends`
+      );
       window.setTimeout(() => setCopiedLink(false), 1800);
     } catch {
       onToast?.(`Clipboard blocked — share room code ${onlineRoom.code} manually.`);

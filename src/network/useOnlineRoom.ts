@@ -14,12 +14,16 @@ import {
   buildWebSocketUrl,
   clearActiveRoomSession,
   deriveSharedPreviewOrigin,
+  getBuiltInServerUrl,
   getPublicWebUrl,
+  getSharedAppServerUrl,
+  hasExplicitBackendOverride,
   isPrivateDevPreviewOrigin,
   isShareablePublicOrigin,
   loadActiveRoomSession,
   markActiveRoomSessionClosed,
   type OnlineBackendMode,
+  probeOrbitoServerHealth,
   resolveActiveServerOrigin,
   resolveDefaultBackendMode,
   saveActiveRoomSession,
@@ -51,6 +55,8 @@ export interface OnlineRoomHook {
   firebaseAvailable: boolean;
   firebaseUser: FirebaseAuthUserSummary | null;
   authLoading: boolean;
+  isProbingSharedServer: boolean;
+  sharedPreviewLive: boolean;
   signInWithGoogle: () => Promise<boolean>;
   signOutGoogle: () => Promise<void>;
   connectionState: 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'error';
@@ -102,8 +108,21 @@ export function useOnlineRoom(options?: {
 }): OnlineRoomHook {
   const initialRoomCode = options?.initialRoomCode ?? null;
 
-  const backendMode: OnlineBackendMode = resolveDefaultBackendMode();
-  const activeServerOrigin = resolveActiveServerOrigin();
+  const [backendMode, setBackendMode] = useState<OnlineBackendMode>(() =>
+    resolveDefaultBackendMode()
+  );
+  const [activeServerOrigin, setActiveServerOrigin] = useState<string>(() =>
+    resolveActiveServerOrigin()
+  );
+  const [isProbingSharedServer, setIsProbingSharedServer] = useState<boolean>(() =>
+    Boolean(
+      isNativeApkShell() &&
+        !getBuiltInServerUrl() &&
+        !hasExplicitBackendOverride() &&
+        getSharedAppServerUrl()
+    )
+  );
+  const [sharedPreviewLive, setSharedPreviewLive] = useState<boolean>(false);
   const [firebaseUser, setFirebaseUser] =
     useState<FirebaseAuthUserSummary | null>(null);
   const [authLoading, setAuthLoading] = useState<boolean>(isFirebaseConfigured);
@@ -118,9 +137,10 @@ export function useOnlineRoom(options?: {
   const [isSearchingRandom, setIsSearchingRandom] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() =>
-    resolveActiveServerOrigin()
-  );
+  const [shareBaseUrl, setShareBaseUrl] = useState<string>(() => {
+    const initialOrigin = resolveActiveServerOrigin();
+    return isPrivateDevPreviewOrigin(initialOrigin) ? '' : initialOrigin;
+  });
   const [apkDownloadUrl, setApkDownloadUrl] = useState<string | null>(null);
 
   const backendModeRef = useRef<OnlineBackendMode>(backendMode);
@@ -131,6 +151,11 @@ export function useOnlineRoom(options?: {
 
   const activeServerOriginRef = useRef<string>(activeServerOrigin);
   activeServerOriginRef.current = activeServerOrigin;
+
+  const backendProbePromiseRef = useRef<Promise<{
+    mode: OnlineBackendMode;
+    origin: string;
+  }> | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const firebaseRoomUnsubRef = useRef<(() => void) | null>(null);
@@ -159,6 +184,7 @@ export function useOnlineRoom(options?: {
   const noticeTimerRef = useRef<number | null>(null);
   const reconnectCountRef = useRef(0);
   const firebaseRestoredUidRef = useRef<string | null>(null);
+  const firebaseFallbackTriedRef = useRef<string | null>(null);
 
   // Subscribe to Firebase Auth state
   useEffect(() => {
@@ -176,7 +202,69 @@ export function useOnlineRoom(options?: {
     return () => unsub();
   }, []);
 
-  // Sync shareBaseUrl + apkDownloadUrl (verify derived preview URL is actually live before sharing)
+  // Auto-detect live shared server for Android APK + check published status on dev preview
+  useEffect(() => {
+    const sharedUrl = getSharedAppServerUrl();
+    if (isNativeApkShell()) {
+      if (getBuiltInServerUrl() || hasExplicitBackendOverride() || !sharedUrl) {
+        setIsProbingSharedServer(false);
+        return;
+      }
+      let cancelled = false;
+      setIsProbingSharedServer(true);
+      const probe = probeOrbitoServerHealth(sharedUrl, 2200).then((live) => {
+        if (!cancelled) {
+          setSharedPreviewLive(live);
+          setIsProbingSharedServer(false);
+          if (live) {
+            backendModeRef.current = 'server';
+            activeServerOriginRef.current = sharedUrl;
+            setBackendMode('server');
+            setActiveServerOrigin(sharedUrl);
+            setShareBaseUrl(sharedUrl);
+            return { mode: 'server' as const, origin: sharedUrl };
+          }
+        }
+        return {
+          mode: backendModeRef.current,
+          origin: activeServerOriginRef.current,
+        };
+      });
+      backendProbePromiseRef.current = probe;
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setIsProbingSharedServer(false);
+    const currentOrigin = activeServerOriginRef.current;
+    if (isPrivateDevPreviewOrigin(currentOrigin)) {
+      const candidate = deriveSharedPreviewOrigin(currentOrigin) || sharedUrl;
+      if (!candidate) return undefined;
+      let cancelled = false;
+      const probe = probeOrbitoServerHealth(candidate, 1800).then((live) => {
+        if (!cancelled) {
+          setSharedPreviewLive(live);
+          if (live && !activeCodeRef.current && !wsRef.current) {
+            activeServerOriginRef.current = candidate;
+            setActiveServerOrigin(candidate);
+            setShareBaseUrl(candidate);
+          }
+        }
+        return {
+          mode: backendModeRef.current,
+          origin: activeServerOriginRef.current,
+        };
+      });
+      backendProbePromiseRef.current = probe;
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, []);
+
+  // Sync shareBaseUrl + apkDownloadUrl (never emit private ais-dev- preview URLs in invite links)
   useEffect(() => {
     if (backendMode === 'firebase') {
       setApkDownloadUrl(null);
@@ -188,44 +276,35 @@ export function useOnlineRoom(options?: {
 
       if (typeof window !== 'undefined' && !isNativeApkShell()) {
         const origin = window.location.origin.replace(/\/+$/, '');
-        setShareBaseUrl(origin);
-        if (isShareablePublicOrigin(origin)) {
-          return;
-        }
         if (isPrivateDevPreviewOrigin(origin)) {
+          setShareBaseUrl('');
           const derived = deriveSharedPreviewOrigin(origin);
           if (!derived) return;
 
           let cancelled = false;
-          const controller = new AbortController();
-          const timer = window.setTimeout(() => controller.abort(), 2500);
-          fetch(`${derived}/api/health`, { signal: controller.signal })
-            .then((res) => {
-              if (!cancelled && res.ok) {
-                setShareBaseUrl(derived);
-              }
-            })
-            .catch(() => {
-              // Shared preview URL not published yet (404) — keep current origin
-            })
-            .finally(() => {
-              window.clearTimeout(timer);
-            });
+          void probeOrbitoServerHealth(derived, 2500).then((live) => {
+            if (!cancelled && live) {
+              setShareBaseUrl(derived);
+              setSharedPreviewLive(true);
+            }
+          });
 
           return () => {
             cancelled = true;
-            window.clearTimeout(timer);
-            controller.abort();
           };
         }
+        setShareBaseUrl(origin);
         return;
       }
 
-      setShareBaseUrl('');
+      const sharedUrl = getSharedAppServerUrl();
+      setShareBaseUrl(sharedPreviewLive && sharedUrl ? sharedUrl : '');
       return;
     }
 
-    setShareBaseUrl(activeServerOrigin);
+    setShareBaseUrl(
+      isPrivateDevPreviewOrigin(activeServerOrigin) ? '' : activeServerOrigin
+    );
     setApkDownloadUrl(null);
     if (!activeServerOrigin) return;
 
@@ -245,15 +324,12 @@ export function useOnlineRoom(options?: {
           }
           if (!data.shareBaseUrl) return;
           const serverProvided = data.shareBaseUrl.replace(/\/+$/, '');
-          if (
-            !isPrivateDevPreviewOrigin(activeServerOrigin) &&
-            isPrivateDevPreviewOrigin(serverProvided)
-          ) {
+          if (isPrivateDevPreviewOrigin(serverProvided)) {
             return;
           }
           if (
             isShareablePublicOrigin(serverProvided) ||
-            isPrivateDevPreviewOrigin(activeServerOrigin)
+            !isPrivateDevPreviewOrigin(activeServerOrigin)
           ) {
             setShareBaseUrl(serverProvided);
           }
@@ -266,7 +342,7 @@ export function useOnlineRoom(options?: {
     return () => {
       cancelled = true;
     };
-  }, [activeServerOrigin, backendMode]);
+  }, [activeServerOrigin, backendMode, sharedPreviewLive]);
 
   const clearHeartbeatTimers = useCallback(() => {
     if (pingIntervalRef.current !== null) {
@@ -387,6 +463,21 @@ export function useOnlineRoom(options?: {
     },
     [clearFirebaseSubscriptions, showNotice]
   );
+
+  const trySilentFirebaseGuest = useCallback(async (): Promise<FirebaseAuthUserSummary | null> => {
+    if (!isFirebaseConfigured) return null;
+    if (firebaseUserRef.current) {
+      return firebaseUserRef.current;
+    }
+    try {
+      const guest = await signInFirebaseAsGuest();
+      setFirebaseUser(guest);
+      firebaseUserRef.current = guest;
+      return guest;
+    } catch {
+      return null;
+    }
+  }, []);
 
   const ensureFirebaseSignedIn = useCallback(async (): Promise<FirebaseAuthUserSummary | null> => {
     if (firebaseUserRef.current) {
@@ -674,6 +765,42 @@ export function useOnlineRoom(options?: {
           } else if (data.type === 'room:notice') {
             showNotice(data.message);
           } else if (data.type === 'room:error') {
+            const lastJoin =
+              lastIntentRef.current?.type === 'room:join' ? lastIntentRef.current : null;
+            if (
+              lastJoin &&
+              data.message.includes('not found') &&
+              isFirebaseConfigured &&
+              firebaseFallbackTriedRef.current !== lastJoin.code
+            ) {
+              firebaseFallbackTriedRef.current = lastJoin.code;
+              void (async () => {
+                const fbUser = await trySilentFirebaseGuest();
+                if (!fbUser) return;
+                const lookup = await firebaseLookupRoom(lastJoin.code);
+                if (!lookup.exists) return;
+                manualLeaveRef.current = true;
+                wsRef.current?.close();
+                wsRef.current = null;
+                backendModeRef.current = 'firebase';
+                setBackendMode('firebase');
+                setError(null);
+                setConnectingAction('join');
+                setConnectionState('connecting');
+                try {
+                  const res = await firebaseJoinRoom(lastJoin.code, lastJoin.nickname);
+                  setMySeat(res.seat);
+                  setRoom(res.room);
+                  attachFirebaseRoomListener(res.code, fbUser.uid, res.seat);
+                } catch (err) {
+                  setConnectingAction(null);
+                  setConnectionState('error');
+                  setError(
+                    formatFirebaseError(err, `Failed to join room ${lastJoin.code}.`)
+                  );
+                }
+              })();
+            }
             setIsSearchingRandom(false);
             setConnectingAction(null);
             setError(data.message);
@@ -915,6 +1042,9 @@ export function useOnlineRoom(options?: {
 
   const lookupRoom = useCallback(
     async (code: string): Promise<RoomLookupResponse> => {
+      if (backendProbePromiseRef.current) {
+        await backendProbePromiseRef.current.catch(() => undefined);
+      }
       const cleanCode = code.trim().toUpperCase();
       if (backendModeRef.current === 'firebase') {
         if (typeof navigator !== 'undefined' && !navigator.onLine) {
@@ -924,8 +1054,30 @@ export function useOnlineRoom(options?: {
             reason: 'You appear to be offline. Reconnect to check this room.',
           };
         }
+        const sharedCandidate = getBuiltInServerUrl() || getSharedAppServerUrl();
         const user = await ensureFirebaseSignedIn();
         if (!user) {
+          if (sharedCandidate && (await probeOrbitoServerHealth(sharedCandidate, 1800))) {
+            try {
+              const sRes = await fetch(
+                `${sharedCandidate}/api/rooms/${encodeURIComponent(cleanCode)}`
+              );
+              if (sRes.ok && (sRes.headers.get('content-type') || '').includes('application/json')) {
+                const sData = (await sRes.json()) as RoomLookupResponse;
+                if (sData.exists) {
+                  backendModeRef.current = 'server';
+                  activeServerOriginRef.current = sharedCandidate;
+                  setBackendMode('server');
+                  setActiveServerOrigin(sharedCandidate);
+                  setError(null);
+                  setConnectionState('idle');
+                  return sData;
+                }
+              }
+            } catch {
+              // ignore shared server fallback probe failure
+            }
+          }
           return {
             exists: false,
             code: cleanCode,
@@ -935,74 +1087,87 @@ export function useOnlineRoom(options?: {
         return firebaseLookupRoom(cleanCode);
       }
 
-    const serverOrigin = activeServerOriginRef.current;
+      const serverOrigin = activeServerOriginRef.current;
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      return {
-        exists: false,
-        code: cleanCode,
-        reason: 'You appear to be offline. Reconnect to check this room.',
-      };
-    }
-
-    if (!serverOrigin) {
-      return {
-        exists: false,
-        code: cleanCode,
-        reason: buildUnreachableErrorMessage(serverOrigin),
-      };
-    }
-
-    const controller = new AbortController();
-    let timeoutId: number | null = null;
-    const armTimerId = window.setTimeout(() => {
-      timeoutId = window.setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
-    }, 0);
-
-    try {
-      const res = await fetch(`${serverOrigin}/api/rooms/${encodeURIComponent(cleanCode)}`, {
-        signal: controller.signal,
-      });
-      window.clearTimeout(armTimerId);
-      if (timeoutId !== null) {
-        window.clearTimeout(timeoutId);
-        timeoutId = null;
-      }
-      if (!res.ok) {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
         return {
           exists: false,
           code: cleanCode,
-          reason: `Server returned status ${res.status} while checking room ${cleanCode}.`,
+          reason: 'You appear to be offline. Reconnect to check this room.',
         };
       }
-      const contentType = res.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
+
+      if (!serverOrigin) {
         return {
           exists: false,
           code: cleanCode,
-          reason: `Room lookup returned an unexpected response while checking ${cleanCode}. Tap Retry or open the published app URL.`,
+          reason: buildUnreachableErrorMessage(serverOrigin),
         };
       }
-      const data = (await res.json()) as RoomLookupResponse;
-      return data;
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
+
+      const controller = new AbortController();
+      let timeoutId: number | null = null;
+      const armTimerId = window.setTimeout(() => {
+        timeoutId = window.setTimeout(() => controller.abort(), LOOKUP_TIMEOUT_MS);
+      }, 0);
+
+      try {
+        const res = await fetch(`${serverOrigin}/api/rooms/${encodeURIComponent(cleanCode)}`, {
+          signal: controller.signal,
+        });
+        window.clearTimeout(armTimerId);
+        if (timeoutId !== null) {
+          window.clearTimeout(timeoutId);
+          timeoutId = null;
+        }
+        if (!res.ok) {
+          return {
+            exists: false,
+            code: cleanCode,
+            reason: `Server returned status ${res.status} while checking room ${cleanCode}.`,
+          };
+        }
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+          return {
+            exists: false,
+            code: cleanCode,
+            reason: `Room lookup returned an unexpected response while checking ${cleanCode}. Tap Retry or open the published app URL.`,
+          };
+        }
+        const data = (await res.json()) as RoomLookupResponse;
+        if (!data.exists && isFirebaseConfigured) {
+          const fbUser = await trySilentFirebaseGuest();
+          if (fbUser) {
+            const fbRes = await firebaseLookupRoom(cleanCode);
+            if (fbRes.exists) {
+              backendModeRef.current = 'firebase';
+              setBackendMode('firebase');
+              return fbRes;
+            }
+          }
+        }
+        return data;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return {
+            exists: false,
+            code: cleanCode,
+            reason: `Timed out checking room ${cleanCode}. Tap Retry or Join directly below.`,
+          };
+        }
         return {
           exists: false,
           code: cleanCode,
-          reason: `Timed out checking room ${cleanCode}. Tap Retry or Join directly below.`,
+          reason: buildUnreachableErrorMessage(serverOrigin),
         };
+      } finally {
+        window.clearTimeout(armTimerId);
+        if (timeoutId !== null) window.clearTimeout(timeoutId);
       }
-      return {
-        exists: false,
-        code: cleanCode,
-        reason: buildUnreachableErrorMessage(serverOrigin),
-      };
-    } finally {
-      window.clearTimeout(armTimerId);
-      if (timeoutId !== null) window.clearTimeout(timeoutId);
-    }
-  }, [ensureFirebaseSignedIn]);
+    },
+    [ensureFirebaseSignedIn, trySilentFirebaseGuest]
+  );
 
   const createRoom = useCallback(
     (nickname: string) => {
@@ -1017,19 +1182,24 @@ export function useOnlineRoom(options?: {
       setReconnectAttempt(0);
       setIsSearchingRandom(false);
       setError(null);
+      setConnectionState('connecting');
+      setConnectingAction('create');
 
-      if (backendModeRef.current === 'firebase') {
-        firebaseLastActionRef.current = { kind: 'create', nickname: cleanName };
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          setConnectionState('error');
-          setError(
-            'You appear to be offline. Reconnect to Wi-Fi or mobile data for online play.'
-          );
-          return;
+      void (async () => {
+        if (backendProbePromiseRef.current) {
+          await backendProbePromiseRef.current.catch(() => undefined);
         }
-        setConnectionState('connecting');
-        setConnectingAction('create');
-        void (async () => {
+
+        if (backendModeRef.current === 'firebase') {
+          firebaseLastActionRef.current = { kind: 'create', nickname: cleanName };
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setConnectingAction(null);
+            setConnectionState('error');
+            setError(
+              'You appear to be offline. Reconnect to Wi-Fi or mobile data for online play.'
+            );
+            return;
+          }
           const user = await ensureFirebaseSignedIn();
           if (!user || backendModeRef.current !== 'firebase') return;
           try {
@@ -1045,11 +1215,11 @@ export function useOnlineRoom(options?: {
               formatFirebaseError(err, 'Could not create Firebase room.')
             );
           }
-        })();
-        return;
-      }
+          return;
+        }
 
-      connectAndSend({ type: 'room:create', nickname: cleanName }, 'create');
+        connectAndSend({ type: 'room:create', nickname: cleanName }, 'create');
+      })();
     },
     [attachFirebaseRoomListener, connectAndSend, ensureFirebaseSignedIn]
   );
@@ -1059,27 +1229,33 @@ export function useOnlineRoom(options?: {
       const cleanCode = code.trim().toUpperCase();
       const cleanName = nickname.trim() || 'Player 2';
       nicknameRef.current = cleanName;
+      firebaseFallbackTriedRef.current = null;
       reconnectCountRef.current = 0;
       setReconnectAttempt(0);
       setIsSearchingRandom(false);
       setError(null);
+      setConnectionState('connecting');
+      setConnectingAction('join');
 
-      if (backendModeRef.current === 'firebase') {
-        firebaseLastActionRef.current = {
-          kind: 'join',
-          code: cleanCode,
-          nickname: cleanName,
-        };
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          setConnectionState('error');
-          setError(
-            'You appear to be offline. Reconnect to Wi-Fi or mobile data to join this room.'
-          );
-          return;
+      void (async () => {
+        if (backendProbePromiseRef.current) {
+          await backendProbePromiseRef.current.catch(() => undefined);
         }
-        setConnectionState('connecting');
-        setConnectingAction('join');
-        void (async () => {
+
+        if (backendModeRef.current === 'firebase') {
+          firebaseLastActionRef.current = {
+            kind: 'join',
+            code: cleanCode,
+            nickname: cleanName,
+          };
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setConnectingAction(null);
+            setConnectionState('error');
+            setError(
+              'You appear to be offline. Reconnect to Wi-Fi or mobile data to join this room.'
+            );
+            return;
+          }
           const user = await ensureFirebaseSignedIn();
           if (!user || backendModeRef.current !== 'firebase') return;
           try {
@@ -1095,27 +1271,27 @@ export function useOnlineRoom(options?: {
               formatFirebaseError(err, `Failed to join room ${cleanCode}.`)
             );
           }
-        })();
-        return;
-      }
+          return;
+        }
 
-      const saved = loadActiveRoomSession(activeServerOriginRef.current);
-      const tokenForRoom =
-        activeCodeRef.current === cleanCode
-          ? sessionTokenRef.current ?? undefined
-          : saved?.code === cleanCode
-            ? saved.sessionToken
-            : undefined;
+        const saved = loadActiveRoomSession(activeServerOriginRef.current);
+        const tokenForRoom =
+          activeCodeRef.current === cleanCode
+            ? sessionTokenRef.current ?? undefined
+            : saved?.code === cleanCode
+              ? saved.sessionToken
+              : undefined;
 
-      connectAndSend(
-        {
-          type: 'room:join',
-          code: cleanCode,
-          nickname: cleanName,
-          sessionToken: tokenForRoom,
-        },
-        'join'
-      );
+        connectAndSend(
+          {
+            type: 'room:join',
+            code: cleanCode,
+            nickname: cleanName,
+            sessionToken: tokenForRoom,
+          },
+          'join'
+        );
+      })();
     },
     [attachFirebaseRoomListener, connectAndSend, ensureFirebaseSignedIn]
   );
@@ -1135,20 +1311,25 @@ export function useOnlineRoom(options?: {
       setMySeat(null);
       setError(null);
       setIsSearchingRandom(true);
+      setConnectionState('connecting');
+      setConnectingAction('random');
 
-      if (backendModeRef.current === 'firebase') {
-        firebaseLastActionRef.current = { kind: 'random', nickname: cleanName };
-        if (typeof navigator !== 'undefined' && !navigator.onLine) {
-          setIsSearchingRandom(false);
-          setConnectionState('error');
-          setError(
-            'You appear to be offline. Connect to internet for VS Online or play VS Bot offline.'
-          );
-          return;
+      void (async () => {
+        if (backendProbePromiseRef.current) {
+          await backendProbePromiseRef.current.catch(() => undefined);
         }
-        setConnectionState('connecting');
-        setConnectingAction('random');
-        void (async () => {
+
+        if (backendModeRef.current === 'firebase') {
+          firebaseLastActionRef.current = { kind: 'random', nickname: cleanName };
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setIsSearchingRandom(false);
+            setConnectingAction(null);
+            setConnectionState('error');
+            setError(
+              'You appear to be offline. Connect to internet for VS Online or play VS Bot offline.'
+            );
+            return;
+          }
           const user = await ensureFirebaseSignedIn();
           if (!user || backendModeRef.current !== 'firebase') return;
           try {
@@ -1194,11 +1375,11 @@ export function useOnlineRoom(options?: {
               formatFirebaseError(err, 'Could not start Firebase matchmaking.')
             );
           }
-        })();
-        return;
-      }
+          return;
+        }
 
-      connectAndSend({ type: 'matchmaking:join', nickname: cleanName }, 'random');
+        connectAndSend({ type: 'matchmaking:join', nickname: cleanName }, 'random');
+      })();
     },
     [
       attachFirebaseRoomListener,
@@ -1392,6 +1573,8 @@ export function useOnlineRoom(options?: {
       firebaseAvailable: isFirebaseConfigured,
       firebaseUser,
       authLoading,
+      isProbingSharedServer,
+      sharedPreviewLive,
       signInWithGoogle,
       signOutGoogle,
       connectionState,
@@ -1423,6 +1606,8 @@ export function useOnlineRoom(options?: {
       backendMode,
       firebaseUser,
       authLoading,
+      isProbingSharedServer,
+      sharedPreviewLive,
       signInWithGoogle,
       signOutGoogle,
       connectionState,

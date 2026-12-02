@@ -13,6 +13,8 @@ import { isNativeApkShell } from './runtimeEnv.ts';
  */
 export const PERSONAL_SERVER_URL = '';
 export const PUBLIC_WEB_URL = '';
+export const SHARED_APP_URL =
+  'https://ais-pre-pf3m6qumxq6yugfkalnpdn-976400725648.asia-southeast1.run.app';
 
 const ROOM_SESSION_STORAGE_KEY = 'orbito3d.activeRoomSession';
 const ROOM_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
@@ -38,6 +40,63 @@ export function getPublicWebUrl(): string {
   return raw ? raw.trim().replace(/\/+$/, '') : '';
 }
 
+export function getSharedAppServerUrl(): string {
+  return SHARED_APP_URL.trim().replace(/\/+$/, '');
+}
+
+export function hasExplicitBackendOverride(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const param = (params.get('backend') ?? params.get('b'))?.trim().toLowerCase();
+    if (
+      param === 'ws' ||
+      param === 'server' ||
+      param === 'fb' ||
+      param === 'firebase'
+    ) {
+      return true;
+    }
+    const stored = window.localStorage
+      .getItem(BACKEND_MODE_STORAGE_KEY)
+      ?.trim()
+      .toLowerCase();
+    return (
+      stored === 'ws' ||
+      stored === 'server' ||
+      stored === 'fb' ||
+      stored === 'firebase'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function probeOrbitoServerHealth(
+  origin: string,
+  timeoutMs = 2200
+): Promise<boolean> {
+  const cleanOrigin = origin.trim().replace(/\/+$/, '');
+  if (!cleanOrigin) return false;
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${cleanOrigin}/api/health`, {
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    if (!res.ok) return false;
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) return false;
+    const data = (await res.json()) as { ok?: unknown } | null;
+    return Boolean(data && data.ok === true);
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 function isLocalBrowserHost(): boolean {
   if (typeof window === 'undefined' || isNativeApkShell()) return false;
   const host = window.location.hostname.toLowerCase();
@@ -56,19 +115,23 @@ export function resolveDefaultBackendMode(): OnlineBackendMode {
   }
   if (typeof window !== 'undefined') {
     try {
-      const param = new URLSearchParams(window.location.search)
-        .get('backend')
+      const params = new URLSearchParams(window.location.search);
+      const param = (params.get('backend') ?? params.get('b'))
         ?.trim()
         .toLowerCase();
       if (param === 'ws' || param === 'server') return 'server';
-      if (param === 'firebase' && isFirebaseConfigured) return 'firebase';
+      if ((param === 'fb' || param === 'firebase') && isFirebaseConfigured) {
+        return 'firebase';
+      }
 
       const stored = window.localStorage
         .getItem(BACKEND_MODE_STORAGE_KEY)
         ?.trim()
         .toLowerCase();
       if (stored === 'ws' || stored === 'server') return 'server';
-      if (stored === 'firebase' && isFirebaseConfigured) return 'firebase';
+      if ((stored === 'fb' || stored === 'firebase') && isFirebaseConfigured) {
+        return 'firebase';
+      }
     } catch {
       // Ignore storage or URL parse issues
     }
@@ -229,12 +292,14 @@ export function isShareablePublicOrigin(origin: string): boolean {
 export function buildInviteLink(
   shareBaseUrl: string,
   roomCode: string,
-  _backendMode: OnlineBackendMode = 'server'
+  backendMode: OnlineBackendMode = 'server'
 ): string {
   const cleanBase = shareBaseUrl.trim().replace(/\/+$/, '');
   const cleanCode = roomCode.trim().toUpperCase();
-  if (!cleanBase || !cleanCode) return '';
-  return `${cleanBase}/?room=${encodeURIComponent(cleanCode)}`;
+  if (!cleanBase || !cleanCode || isPrivateDevPreviewOrigin(cleanBase)) return '';
+  return backendMode === 'firebase'
+    ? `${cleanBase}/?room=${encodeURIComponent(cleanCode)}&b=fb`
+    : `${cleanBase}/?room=${encodeURIComponent(cleanCode)}`;
 }
 
 export function buildWhatsAppInviteMessage(

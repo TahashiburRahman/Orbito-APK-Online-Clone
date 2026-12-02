@@ -37,6 +37,7 @@ import {
   isPrivateDevPreviewOrigin,
   isValidRoomCode,
   parseRoomCodeFromInput,
+  SHARED_APP_URL,
 } from '../utils/serverConfig.ts';
 
 interface TitleScreenProps {
@@ -110,6 +111,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     backendMode,
     firebaseUser,
     authLoading,
+    isProbingSharedServer,
   } = online;
 
   useEffect(() => {
@@ -123,6 +125,13 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
   useEffect(() => {
     if (!initialRoomCode) return;
     if (onlineRoomSnapshot) return;
+    if (isProbingSharedServer) {
+      setInviteStatus({
+        state: 'checking',
+        message: 'Connecting to shared match server…',
+      });
+      return;
+    }
     if (backendMode === 'firebase' && authLoading) {
       setInviteStatus({
         state: 'checking',
@@ -186,6 +195,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
     backendMode,
     firebaseUser,
     authLoading,
+    isProbingSharedServer,
     lookupRoom,
     joinRoom,
     profile.username,
@@ -227,7 +237,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
 
   const shareBase = online.shareBaseUrl;
   const shareUrl =
-    activeRoom && shareBase
+    activeRoom && shareBase && !isPrivateDevPreviewOrigin(shareBase)
       ? buildInviteLink(shareBase, activeRoom.code, online.backendMode)
       : '';
   const whatsAppMessage = activeRoom
@@ -686,32 +696,77 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                   </div>
                   {isPrivateDevPreviewOrigin(shareUrl) && (
                     <div className="rounded-xl border border-[#DDA35D]/35 bg-[#DDA35D]/10 px-3 py-2 text-[11px] leading-snug text-[#F2D9BD]">
-                      Private Dev Link (<span className="font-mono">ais-dev-</span>): test in
-                      another tab on this browser. External phone browsers get Google 403 on{' '}
-                      <span className="font-mono">ais-dev-</span> — Share/Publish the app in AI
-                      Studio and open the public URL to invite another device.
+                      {online.sharedPreviewLive ? (
+                        <>
+                          Private Dev Link (<span className="font-mono">ais-dev-</span>): external
+                          phones get Google 403 here. Open the{' '}
+                          <a
+                            href={SHARED_APP_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-semibold underline text-[#FAF3EA]"
+                          >
+                            Shared App URL
+                          </a>{' '}
+                          to host cross-device rooms with the APK &amp; browsers (no login).
+                        </>
+                      ) : (
+                        <>
+                          Private Dev Link (<span className="font-mono">ais-dev-</span>): test in
+                          another tab on this browser. External phone browsers get Google 403 on{' '}
+                          <span className="font-mono">ais-dev-</span> — Share/Publish the app in AI
+                          Studio and open the public URL to invite another device.
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
               ) : (
-                <p className="text-center text-[11px] leading-relaxed text-[#B8A394]">
-                  Share Room Code{' '}
-                  <span className="font-mono font-semibold text-[#FAF3EA]">
-                    {activeRoom.code}
-                  </span>{' '}
-                  — 1st friend joins as Opponent; up to 5 others can watch as Guests (APK:{' '}
-                  <span className="font-mono text-[#DFCBBB]">
-                    orbito://join/{activeRoom.code}
-                  </span>
-                  ).
-                </p>
+                <div className="space-y-1.5">
+                  <p className="text-center text-[11px] leading-relaxed text-[#B8A394]">
+                    Share Room Code{' '}
+                    <span className="font-mono font-semibold text-[#FAF3EA]">
+                      {activeRoom.code}
+                    </span>{' '}
+                    — 1st friend joins as Opponent; up to 5 others can watch as Guests (APK:{' '}
+                    <span className="font-mono text-[#DFCBBB]">
+                      orbito://join/{activeRoom.code}
+                    </span>
+                    ).
+                  </p>
+                  {isPrivateDevPreviewOrigin(online.activeServerOrigin) && (
+                    <div className="rounded-xl border border-[#DDA35D]/35 bg-[#DDA35D]/10 px-3 py-2 text-[11px] leading-snug text-[#F2D9BD]">
+                      {online.sharedPreviewLive ? (
+                        <>
+                          Public cross-device link available on{' '}
+                          <a
+                            href={SHARED_APP_URL}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="font-semibold underline text-[#FAF3EA]"
+                          >
+                            Shared App URL
+                          </a>
+                          .
+                        </>
+                      ) : (
+                        <>
+                          Private AI Studio preview (<span className="font-mono">ais-dev-</span>):
+                          web link omitted so friends won&apos;t hit Google 403. Click{' '}
+                          <strong>Share</strong> in AI Studio to publish the live public URL for
+                          cross-device browser &amp; APK invites.
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
               )}
 
               <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
                 <span className="truncate font-mono">
                   {online.backendMode === 'firebase'
                     ? 'Free Cloud Server'
-                    : 'Online Match Server'}
+                    : 'Shared Match Server · No Login'}
                 </span>
                 <span className="text-[#7FD199]">
                   {online.connectionState === 'connected'
@@ -901,7 +956,7 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               )}
 
-              {online.backendMode === 'firebase' && (
+              {online.backendMode === 'firebase' ? (
                 <div className="flex items-center justify-between gap-2 rounded-xl border border-[#DDA35D]/25 bg-[#160F0B]/85 px-3 py-2 text-[11px]">
                   <span className="truncate text-[#DFCBBB]">
                     {online.firebaseUser
@@ -922,6 +977,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       Use Google ID
                     </button>
                   )}
+                </div>
+              ) : (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-[#7FD199]/30 bg-[#160F0B]/85 px-3 py-2 text-[11px]">
+                  <span className="truncate font-medium text-[#7FD199]">
+                    Free Shared Match Server · No login required
+                  </span>
+                  <span className="shrink-0 text-[#DFCBBB]">
+                    {online.isProbingSharedServer ? 'Connecting…' : 'Browser & APK'}
+                  </span>
                 </div>
               )}
 
@@ -954,7 +1018,9 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         ? 'Opening live matchmaking channel…'
                         : online.isSearchingRandom
                           ? 'Currently looking for a random opponent…'
-                          : 'Play live as Guest or with Google ID'}
+                          : online.backendMode === 'server'
+                            ? 'Play live with zero login (Browser & APK)'
+                            : 'Play live as Guest or with Google ID'}
                     </div>
                   </div>
                 </div>
@@ -1122,15 +1188,15 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                 </div>
               )}
 
-              {/* Automatic Online Backend Status (Guest ID or optional Google ID) */}
+              {/* Automatic Online Backend Status (Shared Match Server or Firebase Guest/Google) */}
               {online.backendMode === 'firebase' ? (
                 <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#DDA35D]/30 bg-[#160F0B]/85 px-3 py-2.5 text-xs">
                   <div className="min-w-0">
                     <p className="font-semibold text-[#FAF3EA]">
                       {online.firebaseUser && !online.firebaseUser.isAnonymous
                         ? 'Google ID Connected'
-                        : online.error && /Anonymous Auth|operation-not-allowed/i.test(online.error)
-                          ? 'Google ID Required'
+                        : online.error && /Anonymous Auth|operation-not-allowed|Anonymous Guest Play/i.test(online.error)
+                          ? 'Anonymous Guest Play Off'
                           : 'Guest Play Ready'}
                     </p>
                     <p className="truncate text-[11px] text-[#DFCBBB]">
@@ -1138,10 +1204,10 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                         ? online.firebaseUser.isAnonymous
                           ? `${online.firebaseUser.guestId || 'Guest ID'} — invite or join without an account`
                           : `${online.firebaseUser.email || online.firebaseUser.displayName}`
-                        : online.error && /Anonymous Auth|operation-not-allowed/i.test(online.error)
+                        : online.error && /Anonymous Auth|operation-not-allowed|Anonymous Guest Play/i.test(online.error)
                           ? initialRoomCode
-                            ? `Tap Google ID to connect & join Room ${initialRoomCode}`
-                            : 'Tap Google ID or enable Anonymous Auth in Firebase'
+                            ? `Tap Use Google ID temporarily, or turn on Anonymous Auth`
+                            : 'Turn on Anonymous Auth in Firebase, or tap Use Google ID'
                           : initialRoomCode
                             ? `Auto-joining Room ${initialRoomCode}…`
                             : 'Create & share invites instantly as Guest or Google ID'}
@@ -1156,21 +1222,30 @@ export const TitleScreen: React.FC<TitleScreenProps> = ({
                       }}
                       className="shrink-0 rounded-xl bg-gradient-to-r from-[#B8442C] to-[#D45D3E] px-3 py-1.5 text-[11px] font-bold text-[#FAF3EA] transition active:scale-95"
                     >
-                      Google ID
+                      Use Google ID
                     </button>
                   )}
                 </div>
               ) : (
-                <div className="flex items-center justify-between text-[11px] text-[#B8A394]">
-                  <span>Online Match Server (WebSocket)</span>
-                  <span className="text-[#7FD199]">
-                    {online.connectionState === 'connected'
-                      ? 'Connected'
-                      : online.connectionState === 'reconnecting'
-                        ? 'Reconnecting…'
-                        : online.connectionState === 'connecting'
-                          ? 'Connecting…'
-                          : 'Ready'}
+                <div className="flex items-center justify-between gap-2 rounded-2xl border border-[#7FD199]/25 bg-[#160F0B]/85 px-3 py-2.5 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-semibold text-[#FAF3EA]">
+                      Free Shared Match Server · No login required
+                    </p>
+                    <p className="truncate text-[11px] text-[#DFCBBB]">
+                      Browser &amp; Android APK share rooms and invites directly
+                    </p>
+                  </div>
+                  <span className="shrink-0 font-medium text-[#7FD199]">
+                    {online.isProbingSharedServer
+                      ? 'Connecting…'
+                      : online.connectionState === 'connected'
+                        ? 'Connected'
+                        : online.connectionState === 'reconnecting'
+                          ? 'Reconnecting…'
+                          : online.connectionState === 'connecting'
+                            ? 'Connecting…'
+                            : 'Ready'}
                   </span>
                 </div>
               )}

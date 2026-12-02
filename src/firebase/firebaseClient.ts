@@ -153,7 +153,7 @@ export function formatFirebaseError(
     code === 'auth/operation-not-allowed' ||
     /admin-restricted-operation|operation-not-allowed|anonymous.*disabled/i.test(raw)
   ) {
-    return 'Guest play (Anonymous Auth) is not enabled in Firebase Console yet. Enable Authentication -> Sign-in method -> Anonymous, or tap Use Google ID.';
+    return 'Anonymous Guest Play is turned off on this Firebase project. To let players challenge friends without login: enable Authentication -> Sign-in method -> Anonymous in Firebase Console, or publish the shared server URL (or tap Use Google ID).';
   }
 
   if (
